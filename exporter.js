@@ -262,6 +262,8 @@
     var bones = [];
     var slots = [];
     var hiddenSlots = [];
+    var meshes = [];
+    var drawOrder = null;
 
     if (skel) {
       var bKeys = Object.keys(engine.boneOverrides || {});
@@ -330,13 +332,52 @@
           }
         }
       }
+
+      // Mesh deform overrides & Region -> Mesh conversions
+      var seenMeshSlots = {};
+      var mKeys = Object.keys(engine.meshOverrides || {});
+      var cKeys = Object.keys(engine.meshConvertedAttachments || {});
+      var allMeshKeys = mKeys.concat(cKeys);
+      for (var mk = 0; mk < allMeshKeys.length; mk++) {
+        var msIdx = parseInt(allMeshKeys[mk], 10);
+        if (seenMeshSlots[msIdx]) continue;
+        seenMeshSlots[msIdx] = true;
+        var mSlot = skel.slots[msIdx];
+        if (!mSlot) continue;
+        var mOv = engine.meshOverrides && engine.meshOverrides[msIdx];
+        var mConv = engine.meshConvertedAttachments && engine.meshConvertedAttachments[msIdx];
+        var mAtt = (mOv && mOv.attachment) || (mConv && mConv.meshAttachment) || engine.getSlotAttachment(mSlot);
+        meshes.push({
+          slotIndex: msIdx,
+          slotName: mSlot.data.name,
+          attachmentName: (mOv && mOv.attachmentName) || (mConv && mConv.attachmentName) || (mAtt && mAtt.name) || 'mesh',
+          isWeighted: !!(mAtt && mAtt.bones),
+          convertedFromRegion: !!mConv,
+          grid: mConv ? (mConv.cols + 'x' + mConv.rows) : null,
+          vertexCount: mAtt && mAtt.worldVerticesLength ? (mAtt.worldVerticesLength >> 1) : 0,
+          hasDeform: !!(mOv && mOv.deform)
+        });
+      }
+
+      if (engine.hasDrawOrderOverride()) {
+        var curOrder = engine.drawOrderOverride.slice();
+        var movedCount = 0;
+        for (var di = 0; di < curOrder.length; di++) {
+          if (curOrder[di] !== di) movedCount++;
+        }
+        drawOrder = {
+          indices: curOrder,
+          slotNames: curOrder.map(function (idx) { return skel.slots[idx] ? skel.slots[idx].data.name : ('slot_' + idx); }),
+          movedSlotsCount: movedCount
+        };
+      }
     }
 
     var animations = (engine && typeof engine.getModifiedAnimationsSummary === 'function')
       ? engine.getModifiedAnimationsSummary()
       : [];
 
-    var totalChanges = bones.length + slots.length + hiddenSlots.length + animations.length;
+    var totalChanges = bones.length + slots.length + hiddenSlots.length + meshes.length + (drawOrder ? 1 : 0) + animations.length;
     return {
       bundleName: bundle ? bundle.name : '',
       skeletonName: bundle ? bundle.skeletonName : '',
@@ -351,6 +392,8 @@
       bones: bones,
       slots: slots,
       hiddenSlots: hiddenSlots,
+      meshes: meshes,
+      drawOrder: drawOrder,
       animations: animations,
       soloSlotIndex: engine ? engine.soloSlotIndex : -1,
       totalChanges: totalChanges
@@ -440,6 +483,16 @@
           var hNames = summary.hiddenSlots.slice(0, 6).map(function (h) { return h.name; }).join(', ');
           if (summary.hiddenSlots.length > 6) hNames += ' +' + (summary.hiddenSlots.length - 6) + ' more';
           addDiffRow(listEl, 'HIDE', 'badge-constraint', summary.hiddenSlots.length + ' hidden slot(s)', hNames);
+        }
+        for (var mi = 0; mi < summary.meshes.length; mi++) {
+          var mm = summary.meshes[mi];
+          var mDesc = [];
+          if (mm.convertedFromRegion) mDesc.push('Region → ' + mm.grid + ' Mesh');
+          if (mm.hasDeform) mDesc.push('deformed (' + mm.vertexCount + ' verts' + (mm.isWeighted ? ', weighted' : '') + ')');
+          addDiffRow(listEl, 'MESH', 'badge-mesh', mm.slotName + ' / ' + mm.attachmentName, mDesc.join(' · '));
+        }
+        if (summary.drawOrder) {
+          addDiffRow(listEl, 'ORDER', 'badge-slot', 'Draw Order', summary.drawOrder.movedSlotsCount + ' slot(s) reordered');
         }
         for (var a = 0; a < summary.animations.length; a++) {
           var am = summary.animations[a];
@@ -583,6 +636,93 @@
       }
     }
 
+    // Patch modified Mesh vertices & Region->Mesh conversions into json.skins (supports 3.5-3.7 object & 3.8-4.3 array skins!)
+    var forEachSkinAttachment = function (slotName, attName, fn) {
+      if (!json.skins) return;
+      if (Array.isArray(json.skins)) {
+        for (var i = 0; i < json.skins.length; i++) {
+          var skObj = json.skins[i];
+          if (skObj && skObj.attachments && skObj.attachments[slotName] && skObj.attachments[slotName][attName]) {
+            fn(skObj.attachments[slotName], attName, skObj.name);
+          }
+        }
+      } else if (typeof json.skins === 'object') {
+        var skNames = Object.keys(json.skins);
+        for (var j = 0; j < skNames.length; j++) {
+          var skMap = json.skins[skNames[j]];
+          if (skMap && skMap[slotName] && skMap[slotName][attName]) {
+            fn(skMap[slotName], attName, skNames[j]);
+          }
+        }
+      }
+    };
+
+    var buildWeightedJsonVertices = function (att, deformArr) {
+      var out = [];
+      var bones = att.bones || [];
+      var verts = att.vertices || [];
+      var nVerts = (att.worldVerticesLength || 0) >> 1;
+      var v = 0, skip = 0;
+      for (var vi = 0; vi < nVerts; vi++) {
+        var count = bones[v++] || 0;
+        out.push(count);
+        for (var k = 0; k < count; k++, v++, skip++) {
+          var bIdx = bones[v];
+          var vx = (verts[skip * 3] || 0) + ((deformArr && deformArr[skip * 2]) || 0);
+          var vy = (verts[skip * 3 + 1] || 0) + ((deformArr && deformArr[skip * 2 + 1]) || 0);
+          var w = verts[skip * 3 + 2] || 0;
+          out.push(bIdx, r4(vx), r4(vy), r4(w));
+        }
+      }
+      return out;
+    };
+
+    var convKeys = Object.keys(this.engine.meshConvertedAttachments || {});
+    for (var ck = 0; ck < convKeys.length; ck++) {
+      var cIdx = parseInt(convKeys[ck], 10);
+      var conv = this.engine.meshConvertedAttachments[convKeys[ck]];
+      var cSlot = skel.slots[cIdx];
+      if (!conv || !cSlot || !conv.meshAttachment) continue;
+      var mAtt = conv.meshAttachment;
+      var mOvForConv = this.engine.meshOverrides && this.engine.meshOverrides[cIdx];
+      var finalVerts = (mOvForConv && mOvForConv.deform) ? mOvForConv.deform : Array.from(mAtt.vertices || []);
+      forEachSkinAttachment(cSlot.data.name, conv.attachmentName, function (slotAttMap, aKey) {
+        var origEntry = slotAttMap[aKey] || {};
+        var meshJson = {
+          type: 'mesh',
+          uvs: Array.from(mAtt.regionUVs || []).map(r4),
+          triangles: Array.from(mAtt.triangles || []),
+          vertices: finalVerts.map(r4),
+          hull: (mAtt.hullLength || 0) >> 1,
+          width: r4(mAtt.width || origEntry.width || 0),
+          height: r4(mAtt.height || origEntry.height || 0)
+        };
+        if (origEntry.path || (mAtt.path && mAtt.path !== conv.attachmentName)) {
+          meshJson.path = origEntry.path || mAtt.path;
+        }
+        if (origEntry.color) meshJson.color = origEntry.color;
+        slotAttMap[aKey] = meshJson;
+      });
+    }
+
+    var meshOvKeys = Object.keys(this.engine.meshOverrides || {});
+    for (var mk = 0; mk < meshOvKeys.length; mk++) {
+      var msIdx = parseInt(meshOvKeys[mk], 10);
+      if (this.engine.meshConvertedAttachments && this.engine.meshConvertedAttachments[msIdx]) continue;
+      var mov = this.engine.meshOverrides[meshOvKeys[mk]];
+      var mSlotObj = skel.slots[msIdx];
+      if (!mov || !mov.deform || !mov.attachment || !mSlotObj) continue;
+      var targetDefAtt = mov.deformAttachment || mov.attachment;
+      var newJsonVerts = targetDefAtt.bones
+        ? buildWeightedJsonVertices(targetDefAtt, mov.deform)
+        : mov.deform.map(r4);
+      forEachSkinAttachment(mSlotObj.data.name, targetDefAtt.name, function (slotAttMap, aKey) {
+        if (slotAttMap[aKey]) {
+          slotAttMap[aKey].vertices = newJsonVerts;
+        }
+      });
+    }
+
     // Apply Dope Sheet animation edits cleanly in version-accurate JSON wire format
     if (options.applyAnimEdits !== false && typeof this.engine.getModifiedAnimationNames === 'function') {
       var modAnims = this.engine.getModifiedAnimationNames();
@@ -605,6 +745,70 @@
             }
           }
         }
+      }
+    }
+
+    // Patch Setup Draw Order if user reordered slots (or baked live draw order)
+    var targetDrawOrder = null;
+    if (this.engine.hasDrawOrderOverride()) {
+      targetDrawOrder = this.engine.drawOrderOverride.slice();
+    } else if (mode === 'bakePose') {
+      var curLiveOrd = this.engine.getDrawOrderIndices();
+      for (var oi = 0; oi < curLiveOrd.length; oi++) {
+        if (curLiveOrd[oi] !== oi) { targetDrawOrder = curLiveOrd; break; }
+      }
+    }
+    if (targetDrawOrder && Array.isArray(json.slots) && targetDrawOrder.length === skel.slots.length) {
+      var newJsonSlots = [];
+      var newIndexBySlotName = {};
+      for (var di = 0; di < targetDrawOrder.length; di++) {
+        var slName = skel.slots[targetDrawOrder[di]].data.name;
+        if (jsonSlotsByName[slName]) {
+          newIndexBySlotName[slName] = newJsonSlots.length;
+          newJsonSlots.push(jsonSlotsByName[slName]);
+        }
+      }
+      if (newJsonSlots.length === json.slots.length) {
+        // Re-encode any existing animation drawOrder offsets relative to the new json.slots setup order
+        if (json.animations && typeof global.SpineEncodeDrawOrderOffsets === 'function') {
+          var origNames = json.slots.map(function (s) { return s.name; });
+          var animKeys = Object.keys(json.animations);
+          for (var ak = 0; ak < animKeys.length; ak++) {
+            var animObj = json.animations[animKeys[ak]];
+            if (!animObj || !Array.isArray(animObj.drawOrder)) continue;
+            for (var kfIdx = 0; kfIdx < animObj.drawOrder.length; kfIdx++) {
+              var kf = animObj.drawOrder[kfIdx];
+              if (!kf || !Array.isArray(kf.offsets) || kf.offsets.length === 0) continue;
+              // Resolve original slot-name permutation for this keyframe
+              var n = origNames.length;
+              var resolved = new Array(n);
+              for (var r0 = 0; r0 < n; r0++) resolved[r0] = -1;
+              var unchanged = [];
+              var origI = 0;
+              var valid = true;
+              for (var offI = 0; offI < kf.offsets.length; offI++) {
+                var sPos = origNames.indexOf(kf.offsets[offI].slot);
+                if (sPos < origI || sPos < 0) { valid = false; break; }
+                while (origI < sPos) unchanged.push(origI++);
+                var dest = origI + (kf.offsets[offI].offset || 0);
+                if (dest < 0 || dest >= n) { valid = false; break; }
+                resolved[dest] = origI++;
+              }
+              if (!valid) continue;
+              while (origI < n) unchanged.push(origI++);
+              var uPtr = unchanged.length - 1;
+              for (var fill = n - 1; fill >= 0; fill--) {
+                if (resolved[fill] === -1) resolved[fill] = unchanged[uPtr--];
+              }
+              // Map resolved names to indices in newJsonSlots
+              var permInNew = resolved.map(function (oldIdx) { return newIndexBySlotName[origNames[oldIdx]]; });
+              var reEncoded = global.SpineEncodeDrawOrderOffsets(permInNew, newJsonSlots);
+              if (reEncoded.length > 0) kf.offsets = reEncoded;
+              else delete kf.offsets;
+            }
+          }
+        }
+        json.slots = newJsonSlots;
       }
     }
 
@@ -693,6 +897,8 @@
           bones: summary.bones,
           slots: summary.slots,
           hiddenSlots: summary.hiddenSlots,
+          meshes: summary.meshes,
+          drawOrder: summary.drawOrder,
           animations: summary.animations,
           soloSlotIndex: summary.soloSlotIndex
         }

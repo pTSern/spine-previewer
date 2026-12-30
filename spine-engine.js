@@ -167,13 +167,21 @@
 
     // Inspector selection, visibility, and live pose overrides
     this.selectedNode = null; // { type: 'bone'|'slot'|'constraint', index, name, constraintType? }
-    this.transformTool = 'select'; // 'select' | 'translate' | 'rotate' | 'scale' | 'shear'
+    this.transformTool = 'select'; // 'select' | 'translate' | 'rotate' | 'scale' | 'shear' | 'mesh'
     this.hoveredGizmoPart = null;  // 'x' | 'y' | 'xy' | 'ring' | null
     this.activeGizmoDrag = null;   // { tool, part, boneIndex, pivotX, pivotY, startAngle, curAngle, ... }
     this.hiddenSlots = {};
     this.soloSlotIndex = -1;
     this.boneOverrides = {}; // { [boneIndex]: { x?, y?, rotation?, scaleX?, scaleY?, shearX?, shearY? } }
     this.slotOverrides = {}; // { [slotIndex]: { attachmentName?, color? } }
+    this.drawOrderOverride = null; // null | number[] (setup slot indices in bottom->top draw order)
+    this.meshOverrides = {}; // { [slotIndex]: { attachmentName, attachment, isWeighted, deform: number[] } }
+    this.meshConvertedAttachments = {}; // { [slotIndex]: { attachmentName, originalAttachment, meshAttachment, cols, rows } }
+    this.meshSelection = { slotIndex: -1, vertices: {} }; // { slotIndex, vertices: { [vi]: true } }
+    this.meshBrushRadius = 0; // world px soft-selection radius (0 = hard selection)
+    this.hoveredMeshVertex = -1;
+    this.activeMeshDrag = null;
+    this.meshMarquee = null; // { startWorldX, startWorldY, curWorldX, curWorldY, additive, baseVertices }
     this.originalAnimations = {}; // { [animName]: { timelines, duration } }
     this.modifiedAnimations = {}; // { [animName]: { editedTrackIds, editCount, originalDuration } }
     this._sourceJsonCache = null;
@@ -290,6 +298,13 @@
     this.soloSlotIndex = -1;
     this.boneOverrides = {};
     this.slotOverrides = {};
+    this.drawOrderOverride = null;
+    this.meshOverrides = {};
+    this.meshConvertedAttachments = {};
+    this.meshSelection = { slotIndex: -1, vertices: {} };
+    this.hoveredMeshVertex = -1;
+    this.activeMeshDrag = null;
+    this.meshMarquee = null;
     this.originalAnimations = {};
     this.modifiedAnimations = {};
     this._sourceJsonCache = null;
@@ -1109,9 +1124,12 @@
   };
 
   SpinePreviewEngine.prototype.setTransformTool = function (tool) {
-    if (tool === 'select' || tool === 'translate' || tool === 'rotate' || tool === 'scale' || tool === 'shear') {
+    if (tool === 'select' || tool === 'translate' || tool === 'rotate' || tool === 'scale' || tool === 'shear' || tool === 'mesh') {
       this.transformTool = tool;
       this.hoveredGizmoPart = null;
+      this.hoveredMeshVertex = -1;
+      this.activeMeshDrag = null;
+      this.meshMarquee = null;
     }
   };
 
@@ -1490,12 +1508,934 @@
   SpinePreviewEngine.prototype.resetAllOverrides = function () {
     this.boneOverrides = {};
     this.slotOverrides = {};
+    this.drawOrderOverride = null;
+    this.meshOverrides = {};
+    this._restoreAllConvertedMeshes();
+    this.meshSelection = { slotIndex: -1, vertices: {} };
     this._reapplyCurrentPose();
     this._notifyChanges();
   };
 
   SpinePreviewEngine.prototype.hasAnyOverrides = function () {
-    return Object.keys(this.boneOverrides).length > 0 || Object.keys(this.slotOverrides).length > 0;
+    return Object.keys(this.boneOverrides).length > 0 ||
+      Object.keys(this.slotOverrides).length > 0 ||
+      this.drawOrderOverride !== null ||
+      Object.keys(this.meshOverrides).length > 0 ||
+      Object.keys(this.meshConvertedAttachments).length > 0;
+  };
+
+  // =========================================================================
+  // Cross-Version Draw Order Helpers & Live Reordering (Spine 3.5 – 4.3)
+  // =========================================================================
+
+  SpinePreviewEngine.prototype.getDrawOrderSlots = function () {
+    if (!this.skeleton) return [];
+    var d = this.skeleton.drawOrder;
+    if (Array.isArray(d)) return d;
+    if (d && Array.isArray(d.appliedPose)) return d.appliedPose;
+    if (d && Array.isArray(d.pose)) return d.pose;
+    return this.skeleton.slots || [];
+  };
+
+  SpinePreviewEngine.prototype.getDrawOrderIndices = function () {
+    if (!this.skeleton) return [];
+    var slots = this.skeleton.slots || [];
+    var list = this.getDrawOrderSlots();
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var sl = list[i];
+      var idx = (sl && sl.data && typeof sl.data.index === 'number') ? sl.data.index : slots.indexOf(sl);
+      out.push(idx);
+    }
+    return out;
+  };
+
+  SpinePreviewEngine.prototype.setDrawOrderIndicesOnSkeleton = function (orderIndices) {
+    if (!this.skeleton || !Array.isArray(orderIndices)) return;
+    var slots = this.skeleton.slots || [];
+    if (orderIndices.length !== slots.length) return;
+    var d = this.skeleton.drawOrder;
+    if (Array.isArray(d)) {
+      for (var i = 0; i < orderIndices.length; i++) {
+        d[i] = slots[orderIndices[i]];
+      }
+    } else if (d && (Array.isArray(d.pose) || Array.isArray(d.appliedPose))) {
+      for (var j = 0; j < orderIndices.length; j++) {
+        var sl = slots[orderIndices[j]];
+        if (Array.isArray(d.pose)) d.pose[j] = sl;
+        if (Array.isArray(d.appliedPose)) d.appliedPose[j] = sl;
+      }
+    }
+  };
+
+  SpinePreviewEngine.prototype.hasDrawOrderOverride = function () {
+    return Array.isArray(this.drawOrderOverride);
+  };
+
+  SpinePreviewEngine.prototype.setDrawOrderOverride = function (orderIndices) {
+    if (!this.skeleton || !Array.isArray(orderIndices)) return false;
+    var slots = this.skeleton.slots || [];
+    if (orderIndices.length !== slots.length) return false;
+    // Check if matches setup pose identity order when no animation drawOrder exists
+    this.drawOrderOverride = orderIndices.slice();
+    this._reapplyCurrentPose();
+    this._notifyChanges();
+    return true;
+  };
+
+  SpinePreviewEngine.prototype.resetDrawOrderOverride = function () {
+    this.drawOrderOverride = null;
+    this._reapplyCurrentPose();
+    this._notifyChanges();
+  };
+
+  SpinePreviewEngine.prototype.computeMovedDrawOrder = function (slotIndex, targetDrawPos) {
+    if (!this.skeleton) return null;
+    var order = this.getDrawOrderIndices();
+    var oldPos = order.indexOf(slotIndex);
+    if (oldPos < 0) return null;
+    var clamped = Math.max(0, Math.min(order.length - 1, Math.round(targetDrawPos)));
+    if (clamped === oldPos) return { order: order, oldPos: oldPos, newPos: clamped, changed: false };
+    var next = order.slice();
+    next.splice(oldPos, 1);
+    next.splice(clamped, 0, slotIndex);
+    return { order: next, oldPos: oldPos, newPos: clamped, changed: true };
+  };
+
+  // =========================================================================
+  // Cross-Version Mesh Deform Helpers & Interactive Mesh Editing (3.5 – 4.3)
+  // =========================================================================
+
+  SpinePreviewEngine.prototype.isMeshAttachment = function (att) {
+    if (!att) return false;
+    if (this.spine && this.spine.MeshAttachment && att instanceof this.spine.MeshAttachment) return true;
+    return !!(att.triangles && (att.uvs || att.regionUVs) && att.worldVerticesLength > 0);
+  };
+
+  SpinePreviewEngine.prototype.isRegionAttachment = function (att) {
+    if (!att) return false;
+    if (this.spine && this.spine.RegionAttachment && att instanceof this.spine.RegionAttachment) return true;
+    return !!(att.region && !att.triangles && typeof att.width === 'number');
+  };
+
+  SpinePreviewEngine.prototype.getSlotDeformArray = function (slot) {
+    if (!slot) return [];
+    if (this.isV43) {
+      if (slot.appliedPose && Array.isArray(slot.appliedPose.deform)) return slot.appliedPose.deform;
+      if (slot.pose && Array.isArray(slot.pose.deform)) return slot.pose.deform;
+      return [];
+    }
+    if (Array.isArray(slot.deform)) return slot.deform;
+    if (Array.isArray(slot.attachmentVertices)) return slot.attachmentVertices;
+    return [];
+  };
+
+  SpinePreviewEngine.prototype.setSlotDeformArray = function (slot, values) {
+    if (!slot) return;
+    var copyInto = function (target) {
+      if (!Array.isArray(target)) return;
+      target.length = values ? values.length : 0;
+      if (values) {
+        for (var i = 0; i < values.length; i++) target[i] = values[i];
+      }
+    };
+    if (this.isV43) {
+      if (slot.pose && Array.isArray(slot.pose.deform)) copyInto(slot.pose.deform);
+      if (slot.appliedPose && slot.appliedPose !== slot.pose && Array.isArray(slot.appliedPose.deform)) {
+        copyInto(slot.appliedPose.deform);
+      }
+      return;
+    }
+    if (Array.isArray(slot.deform)) {
+      copyInto(slot.deform);
+    } else if (Array.isArray(slot.attachmentVertices)) {
+      copyInto(slot.attachmentVertices);
+    }
+  };
+
+  SpinePreviewEngine.prototype.getMeshDeformTargetAttachment = function (att) {
+    if (!att) return null;
+    if (att.timelineAttachment) return att.timelineAttachment;
+    if (att.deformAttachment) return att.deformAttachment;
+    if (att.sourceMesh) return att.sourceMesh;
+    if (att.parentMesh) return att.parentMesh;
+    return att;
+  };
+
+  SpinePreviewEngine.prototype.getMeshDeformLength = function (att) {
+    if (!att) return 0;
+    if (!att.bones) return att.worldVerticesLength || (att.vertices ? att.vertices.length : 0);
+    // Weighted mesh: vertices array stores [vx, vy, weight] per influence -> deform stores [dx, dy] per influence
+    return att.vertices ? Math.floor(att.vertices.length / 3) * 2 : 0;
+  };
+
+  /**
+   * Builds per-vertex mapping from vertex index `vi` (0..N-1) to its bone influences
+   * and indices inside `att.vertices` & `slot.deform`.
+   */
+  SpinePreviewEngine.prototype.getMeshVertexWeightMap = function (att) {
+    if (!att || !att.worldVerticesLength) return [];
+    var nVerts = att.worldVerticesLength >> 1;
+    var map = new Array(nVerts);
+    if (!att.bones) {
+      for (var i = 0; i < nVerts; i++) {
+        map[i] = { weighted: false, deformOffset: i * 2 };
+      }
+      return map;
+    }
+    var bones = att.bones;
+    var verts = att.vertices || [];
+    var v = 0;
+    var skip = 0;
+    for (var vi = 0; vi < nVerts; vi++) {
+      var count = bones[v++] || 0;
+      var influences = [];
+      var sumW = 0;
+      for (var k = 0; k < count; k++, v++, skip++) {
+        var bIdx = bones[v];
+        var w = verts[skip * 3 + 2] || 0;
+        sumW += w;
+        influences.push({
+          boneIndex: bIdx,
+          vertOffset: skip * 3,
+          deformOffset: skip * 2,
+          weight: w
+        });
+      }
+      map[vi] = { weighted: true, influences: influences, sumWeight: sumW || 1 };
+    }
+    return map;
+  };
+
+  /**
+   * Resolves the currently active MeshAttachment slot for mesh editing.
+   * Priority: selected slot (if mesh) -> first visible mesh slot on selected bone -> null.
+   */
+  SpinePreviewEngine.prototype.getActiveMeshTarget = function () {
+    if (!this.skeleton || !this.selectedNode) return null;
+    var slots = this.skeleton.slots || [];
+    if (this.selectedNode.type === 'slot') {
+      var sl = slots[this.selectedNode.index];
+      var att = sl ? this.getSlotAttachment(sl) : null;
+      if (sl && this.isMeshAttachment(att)) {
+        return {
+          slot: sl,
+          slotIndex: this.selectedNode.index,
+          attachment: att,
+          deformAttachment: this.getMeshDeformTargetAttachment(att),
+          isWeighted: !!att.bones,
+          vertexCount: (att.worldVerticesLength || 0) >> 1,
+          hullCount: (att.hullLength || 0) >> 1
+        };
+      }
+      return null;
+    }
+    if (this.selectedNode.type === 'bone') {
+      var bIdx = this.selectedNode.index;
+      for (var i = 0; i < slots.length; i++) {
+        var s = slots[i];
+        if (!s || !s.bone || !s.bone.data || s.bone.data.index !== bIdx) continue;
+        if (!this.isSlotVisible(i)) continue;
+        var a = this.getSlotAttachment(s);
+        if (this.isMeshAttachment(a)) {
+          return {
+            slot: s,
+            slotIndex: i,
+            attachment: a,
+            deformAttachment: this.getMeshDeformTargetAttachment(a),
+            isWeighted: !!a.bones,
+            vertexCount: (a.worldVerticesLength || 0) >> 1,
+            hullCount: (a.hullLength || 0) >> 1
+          };
+        }
+      }
+    }
+    return null;
+  };
+
+  SpinePreviewEngine.prototype.findFirstVisibleMeshSlot = function () {
+    if (!this.skeleton) return null;
+    var drawOrder = this.getDrawOrderSlots();
+    var slots = this.skeleton.slots || [];
+    for (var i = drawOrder.length - 1; i >= 0; i--) {
+      var sl = drawOrder[i];
+      var sIdx = (sl && sl.data && typeof sl.data.index === 'number') ? sl.data.index : slots.indexOf(sl);
+      if (!this.isSlotVisible(sIdx)) continue;
+      var att = this.getSlotAttachment(sl);
+      if (this.isMeshAttachment(att)) {
+        return { type: 'slot', index: sIdx, name: sl.data.name };
+      }
+    }
+    return null;
+  };
+
+  /**
+   * Returns a fresh Float32Array of length `att.worldVerticesLength` with all vertex world [x, y] positions.
+   */
+  SpinePreviewEngine.prototype.getMeshWorldVertices = function (slot, att) {
+    if (!this.skeleton || !slot || !att || !att.worldVerticesLength) return null;
+    var len = att.worldVerticesLength;
+    var out = new Float32Array(len);
+    try {
+      if (this.isV43) {
+        att.computeWorldVertices(this.skeleton, slot, 0, len, out, 0, 2);
+      } else {
+        att.computeWorldVertices(slot, 0, len, out, 0, 2);
+      }
+    } catch (_) {
+      return null;
+    }
+    var skX = this.skeleton.x || 0;
+    var skY = this.skeleton.y || 0;
+    if (skX !== 0 || skY !== 0) {
+      for (var i = 0; i < len; i += 2) {
+        out[i] += skX;
+        out[i + 1] += skY;
+      }
+    }
+    return out;
+  };
+
+  /**
+   * Returns a full-length base deform array representing the slot's current deform state.
+   * For unweighted meshes, empty deform means setup `att.vertices`.
+   * For weighted meshes, empty deform means all zeros (`length = (att.vertices.length / 3) * 2`).
+   */
+  SpinePreviewEngine.prototype.getCurrentFullDeformArray = function (slot, att) {
+    var expectedLen = this.getMeshDeformLength(att);
+    var cur = this.getSlotDeformArray(slot);
+    if (cur && cur.length === expectedLen) {
+      var copy = new Array(expectedLen);
+      for (var i = 0; i < expectedLen; i++) copy[i] = cur[i];
+      return copy;
+    }
+    if (!att.bones) {
+      var setup = new Array(expectedLen);
+      for (var j = 0; j < expectedLen; j++) setup[j] = att.vertices[j] || 0;
+      return setup;
+    }
+    var zeros = new Array(expectedLen);
+    for (var z = 0; z < expectedLen; z++) zeros[z] = 0;
+    return zeros;
+  };
+
+  /**
+   * Applies a map of world-space deltas `{ [vertexIndex]: { dx, dy } }` onto `baseDeform`
+   * using exact inverse bone matrices (works identically for unweighted AND weighted meshes!).
+   */
+  SpinePreviewEngine.prototype.applyWorldDeltasToDeform = function (slot, att, baseDeform, deltaByVertex) {
+    if (!this.skeleton || !slot || !att || !baseDeform) return null;
+    var next = baseDeform.slice();
+    var wMap = this.getMeshVertexWeightMap(att);
+    var bones = this.skeleton.bones || [];
+    var slotBoneWp = this.getBoneWorldPose(slot.bone);
+
+    var invTransform = function (wp, dwX, dwY) {
+      if (!wp) return [dwX, dwY];
+      var det = wp.a * wp.d - wp.b * wp.c;
+      if (Math.abs(det) < 1e-6) return [0, 0];
+      return [
+        (dwX * wp.d - dwY * wp.b) / det,
+        (dwY * wp.a - dwX * wp.c) / det
+      ];
+    };
+
+    var vKeys = Object.keys(deltaByVertex);
+    for (var k = 0; k < vKeys.length; k++) {
+      var vi = parseInt(vKeys[k], 10);
+      var d = deltaByVertex[vKeys[k]];
+      if (!d || (Math.abs(d.dx) < 1e-6 && Math.abs(d.dy) < 1e-6)) continue;
+      var info = wMap[vi];
+      if (!info) continue;
+
+      if (!info.weighted) {
+        var dl = invTransform(slotBoneWp, d.dx, d.dy);
+        next[info.deformOffset] = (next[info.deformOffset] || 0) + dl[0];
+        next[info.deformOffset + 1] = (next[info.deformOffset + 1] || 0) + dl[1];
+      } else {
+        var scaleW = Math.abs(info.sumWeight) > 1e-6 ? (1 / info.sumWeight) : 1;
+        var sdx = d.dx * scaleW;
+        var sdy = d.dy * scaleW;
+        for (var j = 0; j < info.influences.length; j++) {
+          var inf = info.influences[j];
+          var bObj = bones[inf.boneIndex];
+          var bWp = this.getBoneWorldPose(bObj);
+          var bdl = invTransform(bWp, sdx, sdy);
+          next[inf.deformOffset] = (next[inf.deformOffset] || 0) + bdl[0];
+          next[inf.deformOffset + 1] = (next[inf.deformOffset + 1] || 0) + bdl[1];
+        }
+      }
+    }
+    return next;
+  };
+
+  SpinePreviewEngine.prototype.setMeshOverride = function (slotIndex, attachment, deformArray) {
+    if (!this.skeleton || !this.skeleton.slots[slotIndex] || !attachment || !deformArray) return false;
+    this.meshOverrides[slotIndex] = {
+      attachmentName: attachment.name,
+      attachment: attachment,
+      deformAttachment: this.getMeshDeformTargetAttachment(attachment),
+      isWeighted: !!attachment.bones,
+      deform: deformArray.slice()
+    };
+    this._reapplyCurrentPose();
+    this._notifyChanges();
+    return true;
+  };
+
+  SpinePreviewEngine.prototype.resetMeshOverride = function (slotIndex) {
+    delete this.meshOverrides[slotIndex];
+    if (this.meshConvertedAttachments[slotIndex]) {
+      this._restoreConvertedMesh(slotIndex);
+    }
+    if (this.meshSelection.slotIndex === slotIndex) {
+      this.meshSelection.vertices = {};
+    }
+    this._reapplyCurrentPose();
+    this._notifyChanges();
+  };
+
+  SpinePreviewEngine.prototype.setMeshSelection = function (slotIndex, vertexIndices) {
+    var map = {};
+    if (Array.isArray(vertexIndices)) {
+      for (var i = 0; i < vertexIndices.length; i++) map[vertexIndices[i]] = true;
+    } else if (vertexIndices && typeof vertexIndices === 'object') {
+      for (var k in vertexIndices) {
+        if (Object.prototype.hasOwnProperty.call(vertexIndices, k) && vertexIndices[k]) map[k] = true;
+      }
+    }
+    this.meshSelection = { slotIndex: slotIndex, vertices: map };
+  };
+
+  SpinePreviewEngine.prototype.getSelectedMeshVertexIndices = function (slotIndex) {
+    if (this.meshSelection.slotIndex !== slotIndex) return [];
+    return Object.keys(this.meshSelection.vertices).map(function (k) { return parseInt(k, 10); }).filter(function (n) { return !isNaN(n); }).sort(function (a, b) { return a - b; });
+  };
+
+  SpinePreviewEngine.prototype.hitTestMeshVertex = function (clientX, clientY) {
+    if (this.transformTool !== 'mesh' || !this._lastView) return -1;
+    var target = this.getActiveMeshTarget();
+    if (!target) return -1;
+    var pt = this.screenToWorld(clientX, clientY);
+    if (!pt) return -1;
+    var worldVerts = this.getMeshWorldVertices(target.slot, target.attachment);
+    if (!worldVerts) return -1;
+
+    var tol = 10 * Math.max(0.5, this._lastView.worldScale);
+    var bestIdx = -1;
+    var bestDist = tol;
+    for (var i = 0; i < worldVerts.length; i += 2) {
+      var d = Math.hypot(worldVerts[i] - pt.x, worldVerts[i + 1] - pt.y);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i >> 1;
+      }
+    }
+    return bestIdx;
+  };
+
+  SpinePreviewEngine.prototype.beginMeshVertexDrag = function (clientX, clientY, hitVertexIndex, toggleKey) {
+    var target = this.getActiveMeshTarget();
+    if (!target) return null;
+    var pt = this.screenToWorld(clientX, clientY);
+    if (!pt) return null;
+    var worldVerts = this.getMeshWorldVertices(target.slot, target.attachment);
+    if (!worldVerts) return null;
+
+    if (this.meshSelection.slotIndex !== target.slotIndex) {
+      this.meshSelection = { slotIndex: target.slotIndex, vertices: {} };
+    }
+
+    if (toggleKey) {
+      if (this.meshSelection.vertices[hitVertexIndex]) {
+        delete this.meshSelection.vertices[hitVertexIndex];
+      } else {
+        this.meshSelection.vertices[hitVertexIndex] = true;
+      }
+    } else if (!this.meshSelection.vertices[hitVertexIndex]) {
+      this.meshSelection.vertices = {};
+      this.meshSelection.vertices[hitVertexIndex] = true;
+    }
+
+    var selIndices = this.getSelectedMeshVertexIndices(target.slotIndex);
+    if (selIndices.length === 0) {
+      this.meshSelection.vertices[hitVertexIndex] = true;
+      selIndices = [hitVertexIndex];
+    }
+
+    // Precompute per-vertex brush influence weights (1.0 for selected vertices, smooth falloff inside meshBrushRadius)
+    var weightsByVertex = {};
+    for (var i = 0; i < selIndices.length; i++) {
+      weightsByVertex[selIndices[i]] = 1.0;
+    }
+    var brushR = Math.max(0, this.meshBrushRadius || 0);
+    if (brushR > 0) {
+      var nVerts = worldVerts.length >> 1;
+      for (var vi = 0; vi < nVerts; vi++) {
+        if (weightsByVertex[vi]) continue;
+        var vx = worldVerts[vi * 2], vy = worldVerts[vi * 2 + 1];
+        var minD = Infinity;
+        for (var s = 0; s < selIndices.length; s++) {
+          var si = selIndices[s];
+          var dist = Math.hypot(vx - worldVerts[si * 2], vy - worldVerts[si * 2 + 1]);
+          if (dist < minD) minD = dist;
+        }
+        if (minD < brushR) {
+          var falloff = 0.5 * (1 + Math.cos(Math.PI * (minD / brushR)));
+          if (falloff > 0.005) weightsByVertex[vi] = falloff;
+        }
+      }
+    }
+
+    var prevOverride = this.meshOverrides[target.slotIndex]
+      ? Object.assign({}, this.meshOverrides[target.slotIndex], { deform: this.meshOverrides[target.slotIndex].deform.slice() })
+      : null;
+
+    var baseDeform = this.getCurrentFullDeformArray(target.slot, target.attachment);
+
+    this.activeMeshDrag = {
+      slotIndex: target.slotIndex,
+      slot: target.slot,
+      attachment: target.attachment,
+      hitVertexIndex: hitVertexIndex,
+      selectedIndices: selIndices,
+      weightsByVertex: weightsByVertex,
+      startWorldX: pt.x,
+      startWorldY: pt.y,
+      prevOverride: prevOverride,
+      baseDeform: baseDeform,
+      lastDeform: baseDeform.slice(),
+      changed: false
+    };
+    return this.activeMeshDrag;
+  };
+
+  SpinePreviewEngine.prototype.updateMeshVertexDrag = function (clientX, clientY, snapKey) {
+    var d = this.activeMeshDrag;
+    if (!d || !this.skeleton) return '';
+    var pt = this.screenToWorld(clientX, clientY);
+    if (!pt) return '';
+
+    var dwX = pt.x - d.startWorldX;
+    var dwY = pt.y - d.startWorldY;
+    if (snapKey) {
+      var step = (this._lastView && this._lastView.worldScale < 0.35) ? 1 : 5;
+      dwX = Math.round(dwX / step) * step;
+      dwY = Math.round(dwY / step) * step;
+    }
+
+    var deltaMap = {};
+    var vKeys = Object.keys(d.weightsByVertex);
+    for (var i = 0; i < vKeys.length; i++) {
+      var w = d.weightsByVertex[vKeys[i]];
+      deltaMap[vKeys[i]] = { dx: dwX * w, dy: dwY * w };
+    }
+
+    var nextDeform = this.applyWorldDeltasToDeform(d.slot, d.attachment, d.baseDeform, deltaMap);
+    if (!nextDeform) return '';
+
+    d.changed = true;
+    d.lastDeform = nextDeform;
+    this.meshOverrides[d.slotIndex] = {
+      attachmentName: d.attachment.name,
+      attachment: d.attachment,
+      deformAttachment: this.getMeshDeformTargetAttachment(d.attachment),
+      isWeighted: !!d.attachment.bones,
+      deform: nextDeform
+    };
+    this._reapplyCurrentPose();
+    this._notifyChanges();
+
+    var cnt = d.selectedIndices.length;
+    var label = cnt === 1 ? ('Vert #' + d.hitVertexIndex) : (cnt + ' verts');
+    if (this.meshBrushRadius > 0) label += ' (R' + Math.round(this.meshBrushRadius) + ')';
+    return label + ': Δ' + (dwX >= 0 ? '+' : '') + dwX.toFixed(1) + ', ' + (dwY >= 0 ? '+' : '') + dwY.toFixed(1);
+  };
+
+  SpinePreviewEngine.prototype.endMeshVertexDrag = function () {
+    var d = this.activeMeshDrag;
+    this.activeMeshDrag = null;
+    return d;
+  };
+
+  SpinePreviewEngine.prototype.beginMeshMarquee = function (clientX, clientY, additive) {
+    var target = this.getActiveMeshTarget();
+    if (!target) return null;
+    var pt = this.screenToWorld(clientX, clientY);
+    if (!pt) return null;
+    if (this.meshSelection.slotIndex !== target.slotIndex) {
+      this.meshSelection = { slotIndex: target.slotIndex, vertices: {} };
+    }
+    this.meshMarquee = {
+      slotIndex: target.slotIndex,
+      startWorldX: pt.x,
+      startWorldY: pt.y,
+      curWorldX: pt.x,
+      curWorldY: pt.y,
+      additive: !!additive,
+      baseVertices: additive ? Object.assign({}, this.meshSelection.vertices) : {}
+    };
+    return this.meshMarquee;
+  };
+
+  SpinePreviewEngine.prototype.updateMeshMarquee = function (clientX, clientY) {
+    var m = this.meshMarquee;
+    if (!m) return;
+    var target = this.getActiveMeshTarget();
+    if (!target || target.slotIndex !== m.slotIndex) return;
+    var pt = this.screenToWorld(clientX, clientY);
+    if (!pt) return;
+    m.curWorldX = pt.x;
+    m.curWorldY = pt.y;
+
+    var minX = Math.min(m.startWorldX, m.curWorldX);
+    var maxX = Math.max(m.startWorldX, m.curWorldX);
+    var minY = Math.min(m.startWorldY, m.curWorldY);
+    var maxY = Math.max(m.startWorldY, m.curWorldY);
+
+    var worldVerts = this.getMeshWorldVertices(target.slot, target.attachment);
+    if (!worldVerts) return;
+    var nextSel = Object.assign({}, m.baseVertices);
+    for (var i = 0; i < worldVerts.length; i += 2) {
+      var x = worldVerts[i], y = worldVerts[i + 1];
+      if (x >= minX && x <= maxX && y >= minY && y <= maxY) {
+        nextSel[i >> 1] = true;
+      }
+    }
+    this.meshSelection = { slotIndex: target.slotIndex, vertices: nextSel };
+  };
+
+  SpinePreviewEngine.prototype.endMeshMarquee = function () {
+    var m = this.meshMarquee;
+    this.meshMarquee = null;
+    return m;
+  };
+
+  /**
+   * Sets a single mesh vertex to an exact world (X, Y) coordinate.
+   */
+  SpinePreviewEngine.prototype.setMeshVertexWorldPosition = function (slotIndex, vertexIndex, targetWorldX, targetWorldY) {
+    if (!this.skeleton || !this.skeleton.slots[slotIndex]) return null;
+    var slot = this.skeleton.slots[slotIndex];
+    var att = this.getSlotAttachment(slot);
+    if (!this.isMeshAttachment(att)) return null;
+    var worldVerts = this.getMeshWorldVertices(slot, att);
+    if (!worldVerts || vertexIndex * 2 + 1 >= worldVerts.length) return null;
+
+    var curX = worldVerts[vertexIndex * 2];
+    var curY = worldVerts[vertexIndex * 2 + 1];
+    var dx = targetWorldX - curX;
+    var dy = targetWorldY - curY;
+    var prevOverride = this.meshOverrides[slotIndex]
+      ? Object.assign({}, this.meshOverrides[slotIndex], { deform: this.meshOverrides[slotIndex].deform.slice() })
+      : null;
+    var baseDeform = this.getCurrentFullDeformArray(slot, att);
+    var deltaMap = {};
+    deltaMap[vertexIndex] = { dx: dx, dy: dy };
+    var nextDeform = this.applyWorldDeltasToDeform(slot, att, baseDeform, deltaMap);
+    if (!nextDeform) return null;
+    this.setMeshOverride(slotIndex, att, nextDeform);
+    return { slotIndex: slotIndex, attachment: att, prevOverride: prevOverride, nextDeform: nextDeform };
+  };
+
+  /**
+   * Applies batch geometric operations to the selected mesh vertices (or all vertices if none selected):
+   * - { type: 'nudge', dx, dy }
+   * - { type: 'scale', sx, sy }
+   * - { type: 'rotate', angleDeg }
+   * - { type: 'smooth', factor }
+   * - { type: 'resetSelected' }
+   */
+  SpinePreviewEngine.prototype.transformMeshVertices = function (slotIndex, op) {
+    if (!this.skeleton || !this.skeleton.slots[slotIndex] || !op) return null;
+    var slot = this.skeleton.slots[slotIndex];
+    var att = this.getSlotAttachment(slot);
+    if (!this.isMeshAttachment(att)) return null;
+    var worldVerts = this.getMeshWorldVertices(slot, att);
+    if (!worldVerts) return null;
+
+    var nVerts = worldVerts.length >> 1;
+    var sel = this.getSelectedMeshVertexIndices(slotIndex);
+    if (sel.length === 0) {
+      for (var i = 0; i < nVerts; i++) sel.push(i);
+    }
+
+    var prevOverride = this.meshOverrides[slotIndex]
+      ? Object.assign({}, this.meshOverrides[slotIndex], { deform: this.meshOverrides[slotIndex].deform.slice() })
+      : null;
+    var baseDeform = this.getCurrentFullDeformArray(slot, att);
+    var nextDeform = null;
+
+    if (op.type === 'resetSelected') {
+      nextDeform = baseDeform.slice();
+      var wMap = this.getMeshVertexWeightMap(att);
+      for (var r = 0; r < sel.length; r++) {
+        var info = wMap[sel[r]];
+        if (!info) continue;
+        if (!info.weighted) {
+          nextDeform[info.deformOffset] = att.vertices[info.deformOffset] || 0;
+          nextDeform[info.deformOffset + 1] = att.vertices[info.deformOffset + 1] || 0;
+        } else {
+          for (var j = 0; j < info.influences.length; j++) {
+            var inf = info.influences[j];
+            nextDeform[inf.deformOffset] = 0;
+            nextDeform[inf.deformOffset + 1] = 0;
+          }
+        }
+      }
+    } else {
+      // Compute centroid of selected vertices
+      var cx = 0, cy = 0;
+      for (var c = 0; c < sel.length; c++) {
+        cx += worldVerts[sel[c] * 2];
+        cy += worldVerts[sel[c] * 2 + 1];
+      }
+      cx /= Math.max(1, sel.length);
+      cy /= Math.max(1, sel.length);
+
+      var deltaMap = {};
+      if (op.type === 'nudge') {
+        var ndx = parseFloat(op.dx) || 0;
+        var ndy = parseFloat(op.dy) || 0;
+        for (var n = 0; n < sel.length; n++) deltaMap[sel[n]] = { dx: ndx, dy: ndy };
+      } else if (op.type === 'scale') {
+        var sx = typeof op.sx === 'number' ? op.sx : 1;
+        var sy = typeof op.sy === 'number' ? op.sy : sx;
+        for (var sc = 0; sc < sel.length; sc++) {
+          var vi = sel[sc];
+          var rx = worldVerts[vi * 2] - cx;
+          var ry = worldVerts[vi * 2 + 1] - cy;
+          deltaMap[vi] = { dx: rx * (sx - 1), dy: ry * (sy - 1) };
+        }
+      } else if (op.type === 'rotate') {
+        var rad = (parseFloat(op.angleDeg) || 0) * Math.PI / 180;
+        var cos = Math.cos(rad), sin = Math.sin(rad);
+        for (var rt = 0; rt < sel.length; rt++) {
+          var rvi = sel[rt];
+          var ox = worldVerts[rvi * 2] - cx;
+          var oy = worldVerts[rvi * 2 + 1] - cy;
+          var nx = ox * cos - oy * sin;
+          var ny = ox * sin + oy * cos;
+          deltaMap[rvi] = { dx: nx - ox, dy: ny - oy };
+        }
+      } else if (op.type === 'smooth') {
+        var factor = typeof op.factor === 'number' ? op.factor : 0.4;
+        var adj = {};
+        var tris = att.triangles || [];
+        var addEdge = function (a, b) {
+          if (!adj[a]) adj[a] = {};
+          if (!adj[b]) adj[b] = {};
+          adj[a][b] = true;
+          adj[b][a] = true;
+        };
+        for (var t = 0; t + 2 < tris.length; t += 3) {
+          addEdge(tris[t], tris[t + 1]);
+          addEdge(tris[t + 1], tris[t + 2]);
+          addEdge(tris[t + 2], tris[t]);
+        }
+        for (var sm = 0; sm < sel.length; sm++) {
+          var svi = sel[sm];
+          var nbrs = adj[svi] ? Object.keys(adj[svi]) : [];
+          if (nbrs.length === 0) continue;
+          var ax = 0, ay = 0;
+          for (var nb = 0; nb < nbrs.length; nb++) {
+            var ni = parseInt(nbrs[nb], 10);
+            ax += worldVerts[ni * 2];
+            ay += worldVerts[ni * 2 + 1];
+          }
+          ax /= nbrs.length;
+          ay /= nbrs.length;
+          deltaMap[svi] = {
+            dx: (ax - worldVerts[svi * 2]) * factor,
+            dy: (ay - worldVerts[svi * 2 + 1]) * factor
+          };
+        }
+      }
+      nextDeform = this.applyWorldDeltasToDeform(slot, att, baseDeform, deltaMap);
+    }
+
+    if (!nextDeform) return null;
+    this.setMeshOverride(slotIndex, att, nextDeform);
+    return { slotIndex: slotIndex, attachment: att, prevOverride: prevOverride, nextDeform: nextDeform };
+  };
+
+  /**
+   * Converts a RegionAttachment on `slotIndex` into an editable grid MeshAttachment (cols x rows).
+   * Preserves exact corners, atlas rotation/trim UVs, and color across Spine 3.5 – 4.3!
+   */
+  SpinePreviewEngine.prototype.convertRegionSlotToMesh = function (slotIndex, cols, rows) {
+    if (!this.skeleton || !this.spine || !this.skeleton.slots[slotIndex]) return null;
+    var slot = this.skeleton.slots[slotIndex];
+    var regAtt = this.getSlotAttachment(slot);
+    if (!this.isRegionAttachment(regAtt) || !regAtt.region) return null;
+
+    var cCount = Math.max(1, Math.min(10, parseInt(cols, 10) || 2));
+    var rCount = Math.max(1, Math.min(10, parseInt(rows, 10) || 2));
+
+    // Read the 4 bone-local corners: 0=BL, 1=TL, 2=TR, 3=BR
+    var offsets = (this.isV43 && typeof regAtt.getOffsets === 'function')
+      ? regAtt.getOffsets(slot.appliedPose)
+      : regAtt.offset;
+    if (!offsets || offsets.length < 8) return null;
+
+    var blX = offsets[0], blY = offsets[1];
+    var tlX = offsets[2], tlY = offsets[3];
+    var trX = offsets[4], trY = offsets[5];
+    var brX = offsets[6], brY = offsets[7];
+
+    var reg = regAtt.region;
+    var origW = reg.originalWidth || reg.width || 1;
+    var origH = reg.originalHeight || reg.height || 1;
+    var offX = reg.offsetX || 0;
+    var offY = reg.offsetY || 0;
+    var regW = reg.width || origW;
+    var regH = reg.height || origH;
+
+    var isPre38 = (this.runtimeVersion === '3.5' || this.runtimeVersion === '3.6' || this.runtimeVersion === '3.7');
+    var uMin = isPre38 ? 0 : (offX / origW);
+    var uMax = isPre38 ? 1 : ((offX + regW) / origW);
+    var vTop = isPre38 ? 0 : ((origH - offY - regH) / origH);
+    var vBot = isPre38 ? 1 : ((origH - offY) / origH);
+
+    // Order perimeter (hull) vertices first, then interior vertices (standard Spine MeshAttachment layout)
+    var gridToIdx = {};
+    var vertices = [];
+    var regionUVs = [];
+
+    var pushGridPoint = function (c, r) {
+      var key = c + ',' + r;
+      if (gridToIdx[key] !== undefined) return gridToIdx[key];
+      var s = c / cCount;
+      var t = r / rCount; // 0 = top, 1 = bottom
+      var px = (1 - s) * (1 - t) * tlX + s * (1 - t) * trX + (1 - s) * t * blX + s * t * brX;
+      var py = (1 - s) * (1 - t) * tlY + s * (1 - t) * trY + (1 - s) * t * blY + s * t * brY;
+      var u = uMin + s * (uMax - uMin);
+      var v = vTop + t * (vBot - vTop);
+      var idx = vertices.length >> 1;
+      vertices.push(px, py);
+      regionUVs.push(u, v);
+      gridToIdx[key] = idx;
+      return idx;
+    };
+
+    // Perimeter clockwise: top edge -> right edge -> bottom edge -> left edge
+    var c, r;
+    for (c = 0; c <= cCount; c++) pushGridPoint(c, 0);
+    for (r = 1; r <= rCount; r++) pushGridPoint(cCount, r);
+    for (c = cCount - 1; c >= 0; c--) pushGridPoint(c, rCount);
+    for (r = rCount - 1; r >= 1; r--) pushGridPoint(0, r);
+    var hullLength = vertices.length;
+
+    // Interior vertices
+    for (r = 1; r < rCount; r++) {
+      for (c = 1; c < cCount; c++) {
+        pushGridPoint(c, r);
+      }
+    }
+
+    var triangles = [];
+    for (r = 0; r < rCount; r++) {
+      for (c = 0; c < cCount; c++) {
+        var iTL = gridToIdx[c + ',' + r];
+        var iTR = gridToIdx[(c + 1) + ',' + r];
+        var iBR = gridToIdx[(c + 1) + ',' + (r + 1)];
+        var iBL = gridToIdx[c + ',' + (r + 1)];
+        triangles.push(iTL, iTR, iBR, iTL, iBR, iBL);
+      }
+    }
+
+    var spine = this.spine;
+    var mesh = null;
+    if (this.isV43 && regAtt.sequence && typeof regAtt.sequence.copy === 'function') {
+      mesh = new spine.MeshAttachment(regAtt.name, regAtt.sequence.copy());
+    } else if (spine.MeshAttachment.length >= 2) {
+      mesh = new spine.MeshAttachment(regAtt.name, regAtt.path || regAtt.name);
+    } else {
+      mesh = new spine.MeshAttachment(regAtt.name);
+      mesh.path = regAtt.path || regAtt.name;
+    }
+
+    mesh.region = reg;
+    if ('rendererObject' in regAtt) mesh.rendererObject = regAtt.rendererObject;
+    mesh.bones = null;
+    mesh.vertices = new Float32Array(vertices);
+    mesh.worldVerticesLength = vertices.length;
+    mesh.regionUVs = new Float32Array(regionUVs);
+    mesh.triangles = triangles;
+    mesh.hullLength = hullLength;
+    mesh.width = regAtt.width || origW;
+    mesh.height = regAtt.height || origH;
+    if (regAtt.color && mesh.color && typeof mesh.color.setFromColor === 'function') {
+      mesh.color.setFromColor(regAtt.color);
+    }
+
+    if (typeof mesh.updateSequence === 'function') {
+      mesh.updateSequence();
+    } else if (typeof mesh.updateRegion === 'function') {
+      mesh.updateRegion();
+    } else if (typeof mesh.updateUVs === 'function') {
+      mesh.updateUVs();
+    }
+
+    // Store conversion record and replace inside active skin so animations keep resolving it cleanly
+    var replacedSkins = [];
+    var skins = (this.skeletonData && this.skeletonData.skins) || [];
+    for (var si = 0; si < skins.length; si++) {
+      var sk = skins[si];
+      if (sk && sk.attachments && sk.attachments[slotIndex] && sk.attachments[slotIndex][regAtt.name] === regAtt) {
+        sk.attachments[slotIndex][regAtt.name] = mesh;
+        replacedSkins.push(sk.name);
+      }
+    }
+    if (this.skeleton.skin && this.skeleton.skin.attachments && this.skeleton.skin.attachments[slotIndex] &&
+        this.skeleton.skin.attachments[slotIndex][regAtt.name] === regAtt) {
+      this.skeleton.skin.attachments[slotIndex][regAtt.name] = mesh;
+    }
+
+    this.meshConvertedAttachments[slotIndex] = {
+      slotIndex: slotIndex,
+      attachmentName: regAtt.name,
+      originalAttachment: regAtt,
+      meshAttachment: mesh,
+      replacedSkins: replacedSkins,
+      cols: cCount,
+      rows: rCount
+    };
+
+    this.setSlotAttachmentSafe(slot, mesh);
+    this.meshSelection = { slotIndex: slotIndex, vertices: {} };
+    this._reapplyCurrentPose();
+    this._notifyChanges();
+    return mesh;
+  };
+
+  SpinePreviewEngine.prototype._restoreConvertedMesh = function (slotIndex) {
+    var rec = this.meshConvertedAttachments[slotIndex];
+    if (!rec || !this.skeleton) return;
+    var skins = (this.skeletonData && this.skeletonData.skins) || [];
+    for (var i = 0; i < skins.length; i++) {
+      var sk = skins[i];
+      if (sk && sk.attachments && sk.attachments[slotIndex] && sk.attachments[slotIndex][rec.attachmentName] === rec.meshAttachment) {
+        sk.attachments[slotIndex][rec.attachmentName] = rec.originalAttachment;
+      }
+    }
+    if (this.skeleton.skin && this.skeleton.skin.attachments && this.skeleton.skin.attachments[slotIndex] &&
+        this.skeleton.skin.attachments[slotIndex][rec.attachmentName] === rec.meshAttachment) {
+      this.skeleton.skin.attachments[slotIndex][rec.attachmentName] = rec.originalAttachment;
+    }
+    var slot = this.skeleton.slots[slotIndex];
+    if (slot && this.getSlotAttachment(slot) === rec.meshAttachment) {
+      this.setSlotAttachmentSafe(slot, rec.originalAttachment);
+    }
+    delete this.meshConvertedAttachments[slotIndex];
+  };
+
+  SpinePreviewEngine.prototype._restoreAllConvertedMeshes = function () {
+    var keys = Object.keys(this.meshConvertedAttachments || {});
+    for (var i = 0; i < keys.length; i++) {
+      this._restoreConvertedMesh(parseInt(keys[i], 10));
+    }
+    this.meshConvertedAttachments = {};
   };
 
   SpinePreviewEngine.prototype._reapplyCurrentPose = function () {
@@ -1559,6 +2499,26 @@
           ap.color.b = sov.color.b;
           ap.color.a = sov.color.a;
         }
+      }
+    }
+
+    // Apply live Draw Order override if user reordered slots
+    if (Array.isArray(this.drawOrderOverride)) {
+      this.setDrawOrderIndicesOnSkeleton(this.drawOrderOverride);
+    }
+
+    // Apply live Mesh Deform overrides
+    var mKeys = Object.keys(this.meshOverrides || {});
+    for (var m = 0; m < mKeys.length; m++) {
+      var mSlotIdx = parseInt(mKeys[m], 10);
+      var mSlot = this.skeleton.slots[mSlotIdx];
+      var mOv = this.meshOverrides[mKeys[m]];
+      if (!mSlot || !mOv || !mOv.deform) continue;
+      var curAtt = this.getSlotAttachment(mSlot);
+      if (curAtt && this.isMeshAttachment(curAtt) &&
+          (curAtt === mOv.attachment || curAtt.name === mOv.attachmentName ||
+           this.getMeshDeformTargetAttachment(curAtt) === mOv.deformAttachment)) {
+        this.setSlotDeformArray(mSlot, mOv.deform);
       }
     }
   };
@@ -1766,13 +2726,106 @@
       }
     }
 
-    // Draw active transform gizmo (Move / Rotate / Scale / Shear) on top of selected bone/slot
-    if (this.transformTool !== 'select' && (sel.type === 'bone' || sel.type === 'slot')) {
+    // Draw active transform gizmo (Move / Rotate / Scale / Shear) OR interactive Mesh Vertex Overlay
+    if (this.transformTool === 'mesh') {
+      this._drawMeshEditOverlay(shapes, view);
+    } else if (this.transformTool !== 'select' && (sel.type === 'bone' || sel.type === 'slot')) {
       this._drawTransformGizmo(shapes);
     }
 
     shapes.end();
     this.debugShader.unbind();
+  };
+
+  SpinePreviewEngine.prototype._drawMeshEditOverlay = function (shapes, view) {
+    var target = this.getActiveMeshTarget();
+    if (!target) return;
+    var att = target.attachment;
+    var worldVerts = this.getMeshWorldVertices(target.slot, att);
+    if (!worldVerts || worldVerts.length < 4) return;
+
+    var px = Math.max(0.5, view.worldScale);
+    var nVerts = worldVerts.length >> 1;
+    var hullCount = target.hullCount || 0;
+    var selMap = (this.meshSelection.slotIndex === target.slotIndex) ? this.meshSelection.vertices : {};
+
+    // 1. Interior mesh triangles wireframe
+    var tris = att.triangles || [];
+    shapes.setColorWith(0.55, 0.72, 1.0, 0.42);
+    for (var ti = 0; ti + 2 < tris.length; ti += 3) {
+      var i0 = tris[ti] * 2, i1 = tris[ti + 1] * 2, i2 = tris[ti + 2] * 2;
+      if (i0 + 1 >= worldVerts.length || i1 + 1 >= worldVerts.length || i2 + 1 >= worldVerts.length) continue;
+      shapes.line(worldVerts[i0], worldVerts[i0 + 1], worldVerts[i1], worldVerts[i1 + 1]);
+      shapes.line(worldVerts[i1], worldVerts[i1 + 1], worldVerts[i2], worldVerts[i2 + 1]);
+      shapes.line(worldVerts[i2], worldVerts[i2 + 1], worldVerts[i0], worldVerts[i0 + 1]);
+    }
+
+    // 2. Hull outline (bright violet-cyan)
+    if (hullCount >= 2) {
+      shapes.setColorWith(0.32, 0.92, 1.0, 0.95);
+      for (var h = 0; h < hullCount; h++) {
+        var nextH = (h + 1) % hullCount;
+        shapes.line(worldVerts[h * 2], worldVerts[h * 2 + 1], worldVerts[nextH * 2], worldVerts[nextH * 2 + 1]);
+      }
+    }
+
+    // 3. Soft-selection brush radius ring around hovered or active vertex
+    var brushR = Math.max(0, this.meshBrushRadius || 0);
+    if (brushR > 0) {
+      var refVi = this.activeMeshDrag ? this.activeMeshDrag.hitVertexIndex : this.hoveredMeshVertex;
+      if (refVi >= 0 && refVi < nVerts) {
+        shapes.setColorWith(0.68, 0.55, 1.0, 0.65);
+        shapes.circle(false, worldVerts[refVi * 2], worldVerts[refVi * 2 + 1], brushR, null, 40);
+      }
+    }
+
+    // 4. Interactive vertex control handles
+    var rNorm = 3.6 * px;
+    var rSel = 5.0 * px;
+    var hasOv = !!this.meshOverrides[target.slotIndex];
+    for (var vi = 0; vi < nVerts; vi++) {
+      var vx = worldVerts[vi * 2];
+      var vy = worldVerts[vi * 2 + 1];
+      var isSel = !!selMap[vi];
+      var isHov = (vi === this.hoveredMeshVertex);
+      var isHull = vi < hullCount;
+
+      if (isSel) {
+        shapes.setColorWith(1.0, 0.85, 0.18, 1.0);
+        shapes.rect(true, vx - rSel, vy - rSel, rSel * 2, rSel * 2);
+        shapes.setColorWith(1.0, 1.0, 1.0, 0.95);
+        shapes.rect(false, vx - rSel - 1.2 * px, vy - rSel - 1.2 * px, (rSel + 1.2 * px) * 2, (rSel + 1.2 * px) * 2);
+      } else if (isHov) {
+        shapes.setColorWith(1.0, 1.0, 1.0, 1.0);
+        shapes.rect(true, vx - rSel, vy - rSel, rSel * 2, rSel * 2);
+        shapes.setColorWith(0.36, 0.85, 1.0, 1.0);
+        shapes.rect(false, vx - rSel - 1.2 * px, vy - rSel - 1.2 * px, (rSel + 1.2 * px) * 2, (rSel + 1.2 * px) * 2);
+      } else {
+        if (hasOv) {
+          shapes.setColorWith(0.98, 0.62, 0.25, 0.92);
+        } else if (isHull) {
+          shapes.setColorWith(0.24, 0.88, 1.0, 0.92);
+        } else {
+          shapes.setColorWith(0.68, 0.56, 1.0, 0.92);
+        }
+        shapes.rect(true, vx - rNorm, vy - rNorm, rNorm * 2, rNorm * 2);
+        shapes.setColorWith(0.06, 0.08, 0.12, 0.95);
+        shapes.rect(false, vx - rNorm, vy - rNorm, rNorm * 2, rNorm * 2);
+      }
+    }
+
+    // 5. Marquee box selection rectangle
+    if (this.meshMarquee) {
+      var m = this.meshMarquee;
+      var mx = Math.min(m.startWorldX, m.curWorldX);
+      var my = Math.min(m.startWorldY, m.curWorldY);
+      var mw = Math.abs(m.curWorldX - m.startWorldX);
+      var mh = Math.abs(m.curWorldY - m.startWorldY);
+      shapes.setColorWith(0.36, 0.55, 1.0, 0.18);
+      shapes.rect(true, mx, my, mw, mh);
+      shapes.setColorWith(0.45, 0.7, 1.0, 0.92);
+      shapes.rect(false, mx, my, mw, mh);
+    }
   };
 
   SpinePreviewEngine.prototype._drawTransformGizmo = function (shapes) {
@@ -1989,7 +3042,7 @@
     if (bestBone && this.options.drawBones) return bestBone;
 
     // 2. Check visible slots from top of drawOrder down to bottom
-    var drawOrder = this.skeleton.drawOrder || this.skeleton.slots || [];
+    var drawOrder = this.getDrawOrderSlots();
     for (var s = drawOrder.length - 1; s >= 0; s--) {
       var slot = drawOrder[s];
       var slotIdx = slot.data ? slot.data.index : this.skeleton.slots.indexOf(slot);

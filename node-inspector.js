@@ -104,8 +104,13 @@
     this._liveRefs = null;
     this._treeSlotAttBadges = {}; // slotIndex -> span element
     this._treeBoneModDots = {};   // boneIndex -> span element
+    this._drawOrderDrag = null;   // active pointer drag state in Draw Order panel
+    this._editingDrawIdx = false; // true while inline #number input is open
+    this._lastDrawOrderSig = '';
+    this._flashSlotIndex = -1;
 
     this._bindControls();
+    this._bindDrawOrderDragGlobals();
   }
 
   SpineNodeInspector.prototype._bindControls = function () {
@@ -183,6 +188,21 @@
       });
     }
 
+    var btnResetOrder = $('btnTreeResetOrder');
+    if (btnResetOrder) {
+      btnResetOrder.addEventListener('click', function () {
+        if (self.callbacks.onPushUndo && self.engine.hasDrawOrderOverride()) {
+          self.callbacks.onPushUndo({
+            type: 'drawOrder',
+            prevOverride: self.engine.drawOrderOverride.slice()
+          });
+        }
+        self.engine.resetDrawOrderOverride();
+        self.renderTree();
+        self.renderProperties();
+      });
+    }
+
     var btnResetOv = $('btnResetAllOverrides');
     if (btnResetOv) {
       btnResetOv.addEventListener('click', function () {
@@ -191,6 +211,150 @@
         self.renderProperties();
       });
     }
+  };
+
+  SpineNodeInspector.prototype._bindDrawOrderDragGlobals = function () {
+    var self = this;
+
+    window.addEventListener('mousemove', function (e) {
+      var d = self._drawOrderDrag;
+      if (!d) return;
+      if (!d.active && Math.abs(e.clientY - d.startY) > 4) {
+        d.active = true;
+        if (d.sourceRow) d.sourceRow.classList.add('dragging-source');
+        var ghost = document.createElement('div');
+        ghost.className = 'draw-order-drag-ghost';
+        ghost.textContent = '#' + d.oldDrawPos + ' · ' + d.slotName;
+        document.body.appendChild(ghost);
+        d.ghostEl = ghost;
+        document.body.style.cursor = 'grabbing';
+      }
+      if (!d.active) return;
+
+      if (d.ghostEl) {
+        d.ghostEl.style.left = (e.clientX + 12) + 'px';
+        d.ghostEl.style.top = (e.clientY - 12) + 'px';
+      }
+
+      var body = $('nodeTreeBody');
+      if (!body) return;
+      var bodyRect = body.getBoundingClientRect();
+      // Auto-scroll when near top or bottom of Draw Order list
+      if (e.clientY < bodyRect.top + 26) {
+        body.scrollTop = Math.max(0, body.scrollTop - 8);
+      } else if (e.clientY > bodyRect.bottom - 26) {
+        body.scrollTop += 8;
+      }
+
+      // Clear previous drop markers
+      if (d.hoverRow) {
+        d.hoverRow.classList.remove('drop-above', 'drop-below');
+        d.hoverRow = null;
+      }
+
+      var rows = body.querySelectorAll('.tree-row-draworder');
+      var bestRow = null;
+      var bestDist = Infinity;
+      var placeAbove = true;
+
+      for (var i = 0; i < rows.length; i++) {
+        var r = rows[i];
+        var rect = r.getBoundingClientRect();
+        var mid = rect.top + rect.height * 0.5;
+        if (e.clientY >= rect.top && e.clientY <= rect.bottom) {
+          bestRow = r;
+          placeAbove = e.clientY < mid;
+          break;
+        }
+        var dist = Math.abs(e.clientY - mid);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestRow = r;
+          placeAbove = e.clientY < mid;
+        }
+      }
+
+      if (bestRow) {
+        var targetPos = parseInt(bestRow.getAttribute('data-draw-pos'), 10);
+        if (!isNaN(targetPos)) {
+          var insertPos;
+          if (placeAbove) {
+            insertPos = (d.oldDrawPos < targetPos) ? targetPos : (targetPos + 1);
+          } else {
+            insertPos = (d.oldDrawPos < targetPos) ? (targetPos - 1) : targetPos;
+          }
+          var total = self.engine.getDrawOrderSlots().length;
+          insertPos = Math.max(0, Math.min(total - 1, insertPos));
+          d.targetInsertPos = insertPos;
+          d.hoverRow = bestRow;
+          bestRow.classList.add(placeAbove ? 'drop-above' : 'drop-below');
+          if (d.ghostEl) {
+            d.ghostEl.textContent = '#' + d.oldDrawPos + ' → #' + insertPos + ' · ' + d.slotName;
+          }
+        }
+      }
+    });
+
+    window.addEventListener('mouseup', function () {
+      var d = self._drawOrderDrag;
+      if (!d) return;
+      self._drawOrderDrag = null;
+      if (d.sourceRow) d.sourceRow.classList.remove('dragging-source');
+      if (d.hoverRow) d.hoverRow.classList.remove('drop-above', 'drop-below');
+      if (d.ghostEl && d.ghostEl.parentNode) d.ghostEl.parentNode.removeChild(d.ghostEl);
+      document.body.style.cursor = '';
+
+      if (d.active && typeof d.targetInsertPos === 'number' && d.targetInsertPos !== d.oldDrawPos) {
+        self._suppressNextRowClick = true;
+        setTimeout(function () { self._suppressNextRowClick = false; }, 60);
+        self._applyDrawOrderMove(d.slotIndex, d.targetInsertPos);
+      }
+    });
+
+    window.addEventListener('keydown', function (e) {
+      if (e.key === 'Escape' && self._drawOrderDrag) {
+        var d = self._drawOrderDrag;
+        self._drawOrderDrag = null;
+        if (d.sourceRow) d.sourceRow.classList.remove('dragging-source');
+        if (d.hoverRow) d.hoverRow.classList.remove('drop-above', 'drop-below');
+        if (d.ghostEl && d.ghostEl.parentNode) d.ghostEl.parentNode.removeChild(d.ghostEl);
+        document.body.style.cursor = '';
+      }
+    });
+  };
+
+  SpineNodeInspector.prototype._applyDrawOrderMove = function (slotIndex, targetDrawPos) {
+    if (!this.engine || !this.engine.skeleton) return false;
+    var res = this.engine.computeMovedDrawOrder(slotIndex, targetDrawPos);
+    if (!res || !res.changed) return false;
+
+    if (this.callbacks.isAutoKeyEnabled && this.callbacks.isAutoKeyEnabled() &&
+        this.callbacks.onAutoKeyDrawOrder && this.engine.currentAnimation) {
+      this.engine.drawOrderOverride = null;
+      this.callbacks.onAutoKeyDrawOrder(res.order, true);
+    } else {
+      if (this.callbacks.onPushUndo) {
+        this.callbacks.onPushUndo({
+          type: 'drawOrder',
+          prevOverride: Array.isArray(this.engine.drawOrderOverride) ? this.engine.drawOrderOverride.slice() : null
+        });
+      }
+      this.engine.setDrawOrderOverride(res.order);
+    }
+
+    this._flashSlotIndex = slotIndex;
+    this.renderTree();
+    this.renderProperties();
+    var self = this;
+    setTimeout(function () {
+      self._flashSlotIndex = -1;
+      var body = $('nodeTreeBody');
+      if (body) {
+        var flashed = body.querySelectorAll('.draw-order-flash');
+        for (var i = 0; i < flashed.length; i++) flashed[i].classList.remove('draw-order-flash');
+      }
+    }, 650);
+    return true;
   };
 
   SpineNodeInspector.prototype.onSkeletonLoaded = function () {
@@ -315,9 +479,17 @@
     if (btnVis) {
       btnVis.classList.toggle('hidden', !this.engine.hasHiddenOrSoloSlots());
     }
+    var btnOrd = $('btnTreeResetOrder');
+    if (btnOrd) {
+      btnOrd.classList.toggle('hidden', !this.engine.hasDrawOrderOverride());
+    }
     var btnOv = $('btnResetAllOverrides');
     if (btnOv) {
       btnOv.classList.toggle('hidden', !this.engine.hasAnyOverrides());
+    }
+    if (typeof global.__REFRESH_ICON_COLLAPSE__ === 'function') {
+      var treeBar = document.querySelector('[data-icon-collapse="tree"]');
+      if (treeBar) global.__REFRESH_ICON_COLLAPSE__(treeBar);
     }
   };
 
@@ -478,7 +650,7 @@
       }
 
       row.addEventListener('click', function () {
-        self.selectNode({ type: 'bone', index: bIdx, name: bone.data.name }, { scrollIntoView: false, openProperties: true });
+        self.selectNode({ type: 'bone', index: bIdx, name: bone.data.name }, { scrollIntoView: false, openProperties: true, source: 'tree' });
       });
       row.addEventListener('dblclick', function () {
         self.engine.focusOnNode({ type: 'bone', index: bIdx, name: bone.data.name });
@@ -568,13 +740,15 @@
   };
 
   SpineNodeInspector.prototype._renderDrawOrderTree = function (frag, skel) {
-    var drawOrder = skel.drawOrder || skel.slots || [];
+    var drawOrder = this.engine.getDrawOrderSlots();
     var q = this.searchQuery;
+    var sigParts = [];
 
-    // Topmost rendered slot at top (reverse of drawOrder array)
+    // Topmost rendered slot at top (reverse of drawOrder array: #N-1 at top -> #0 at bottom)
     for (var d = drawOrder.length - 1; d >= 0; d--) {
       var slot = drawOrder[d];
-      var sIdx = slot.data ? slot.data.index : skel.slots.indexOf(slot);
+      var sIdx = (slot && slot.data && typeof slot.data.index === 'number') ? slot.data.index : skel.slots.indexOf(slot);
+      sigParts.push(sIdx);
       var att = this.engine.getSlotAttachment(slot);
       if (q) {
         var bName = (slot.bone && slot.bone.data) ? slot.bone.data.name.toLowerCase() : '';
@@ -582,29 +756,69 @@
         var aName = (att && att.name) ? att.name.toLowerCase() : '';
         if (sName.indexOf(q) === -1 && bName.indexOf(q) === -1 && aName.indexOf(q) === -1) continue;
       }
-      frag.appendChild(this._createSlotRow(slot, sIdx, 0, true, d));
+      frag.appendChild(this._createSlotRow(slot, sIdx, 0, true, d, drawOrder.length));
     }
+    this._lastDrawOrderSig = sigParts.join(',');
   };
 
-  SpineNodeInspector.prototype._createSlotRow = function (slot, sIdx, depth, showDrawIndex, drawPos) {
+  SpineNodeInspector.prototype._createSlotRow = function (slot, sIdx, depth, showDrawIndex, drawPos, totalDrawCount) {
     var self = this;
     var att = this.engine.getSlotAttachment(slot);
     var isSel = this.selected && this.selected.type === 'slot' && this.selected.index === sIdx;
     var isVis = this.engine.isSlotVisible(sIdx);
     var isSolo = this.engine.soloSlotIndex === sIdx;
+    var hasSlotMod = !!(this.engine.slotOverrides[sIdx] || this.engine.meshOverrides[sIdx] || this.engine.meshConvertedAttachments[sIdx]);
 
     var row = document.createElement('div');
     row.className = 'tree-row tree-row-slot' +
+      (showDrawIndex ? ' tree-row-draworder' : '') +
       (isSel ? ' selected' : '') +
       (!isVis ? ' slot-hidden' : '') +
-      (isSolo ? ' slot-solo' : '');
+      (isSolo ? ' slot-solo' : '') +
+      (showDrawIndex && this._flashSlotIndex === sIdx ? ' draw-order-flash' : '');
     row.style.paddingLeft = (6 + depth * 14) + 'px';
 
     if (showDrawIndex) {
+      row.setAttribute('data-slot-index', String(sIdx));
+      row.setAttribute('data-draw-pos', String(drawPos));
+
+      // Drag handle grip for Way 2 (drag node up/down)
+      var grip = document.createElement('span');
+      grip.className = 'tree-drag-handle';
+      grip.title = 'Drag up/down to reorder z-order';
+      grip.textContent = '⋮⋮';
+      row.appendChild(grip);
+
+      // Clickable #number badge for Way 1 (click -> enter new order -> auto re-sort)
       var idxBadge = document.createElement('span');
-      idxBadge.className = 'tree-draw-idx';
+      idxBadge.className = 'tree-draw-idx editable';
       idxBadge.textContent = '#' + drawPos;
+      idxBadge.title = 'Click to change z-order (0 = back, ' + ((totalDrawCount || 1) - 1) + ' = front)';
+      idxBadge.addEventListener('mousedown', function (e) {
+        e.stopPropagation();
+      });
+      idxBadge.addEventListener('click', function (e) {
+        e.stopPropagation();
+        self._openInlineDrawOrderEditor(idxBadge, sIdx, drawPos, totalDrawCount || self.engine.getDrawOrderSlots().length);
+      });
       row.appendChild(idxBadge);
+
+      // Pointer-based row dragging (never collides with file drop overlay!)
+      row.addEventListener('mousedown', function (e) {
+        if (e.button !== 0) return;
+        if (e.target.closest('.tree-eye-btn, .tree-draw-idx, .tree-draw-idx-input')) return;
+        self._drawOrderDrag = {
+          slotIndex: sIdx,
+          slotName: slot.data.name,
+          oldDrawPos: drawPos,
+          startY: e.clientY,
+          sourceRow: row,
+          hoverRow: null,
+          ghostEl: null,
+          targetInsertPos: drawPos,
+          active: false
+        };
+      });
     } else {
       var spacer = document.createElement('span');
       spacer.className = 'tree-chevron leaf';
@@ -621,6 +835,13 @@
     label.textContent = slot.data.name;
     label.title = slot.data.name + ' (bone: ' + (slot.bone && slot.bone.data ? slot.bone.data.name : '?') + ')';
     row.appendChild(label);
+
+    if (hasSlotMod) {
+      var sModDot = document.createElement('span');
+      sModDot.className = 'tree-mod-dot';
+      sModDot.title = this.engine.meshOverrides[sIdx] ? 'Mesh deformed' : 'Slot overridden';
+      row.appendChild(sModDot);
+    }
 
     var attBadge = document.createElement('span');
     attBadge.className = 'tree-att-badge' + (att ? '' : ' empty');
@@ -652,13 +873,68 @@
     row.appendChild(eye);
 
     row.addEventListener('click', function () {
-      self.selectNode({ type: 'slot', index: sIdx, name: slot.data.name }, { scrollIntoView: false, openProperties: true });
+      if (self._suppressNextRowClick) return;
+      self.selectNode({ type: 'slot', index: sIdx, name: slot.data.name }, { scrollIntoView: false, openProperties: true, source: 'tree' });
     });
-    row.addEventListener('dblclick', function () {
+    row.addEventListener('dblclick', function (e) {
+      if (e.target.closest('.tree-draw-idx, .tree-draw-idx-input')) return;
       self.engine.focusOnNode({ type: 'slot', index: sIdx, name: slot.data.name });
     });
 
     return row;
+  };
+
+  SpineNodeInspector.prototype._openInlineDrawOrderEditor = function (badgeEl, slotIndex, curDrawPos, totalSlots) {
+    if (!badgeEl || !badgeEl.parentNode) return;
+    var self = this;
+    this._editingDrawIdx = true;
+
+    var inp = document.createElement('input');
+    inp.type = 'number';
+    inp.className = 'tree-draw-idx-input';
+    inp.min = '0';
+    inp.max = String(Math.max(0, totalSlots - 1));
+    inp.step = '1';
+    inp.value = String(curDrawPos);
+    inp.title = 'Enter new z-order (0 – ' + Math.max(0, totalSlots - 1) + ') and press Enter';
+
+    var finished = false;
+    var closeEditor = function (commit) {
+      if (finished) return;
+      finished = true;
+      self._editingDrawIdx = false;
+      var parsed = parseInt(inp.value, 10);
+      if (commit && !isNaN(parsed)) {
+        var clamped = Math.max(0, Math.min(Math.max(0, totalSlots - 1), parsed));
+        if (clamped !== curDrawPos) {
+          self._applyDrawOrderMove(slotIndex, clamped);
+          return;
+        }
+      }
+      if (inp.parentNode) {
+        inp.parentNode.replaceChild(badgeEl, inp);
+      }
+    };
+
+    inp.addEventListener('mousedown', function (e) { e.stopPropagation(); });
+    inp.addEventListener('click', function (e) { e.stopPropagation(); });
+    inp.addEventListener('keydown', function (e) {
+      e.stopPropagation();
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        closeEditor(true);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        closeEditor(false);
+      }
+    });
+    inp.addEventListener('blur', function () {
+      closeEditor(true);
+    });
+
+    badgeEl.parentNode.replaceChild(inp, badgeEl);
+    inp.focus();
+    inp.select();
   };
 
   SpineNodeInspector.prototype._collectConstraints = function (skel) {
@@ -1043,7 +1319,9 @@
     var isVis = this.engine.isSlotVisible(slotIndex);
     var isSolo = this.engine.soloSlotIndex === slotIndex;
     var hasOverride = !!this.engine.slotOverrides[slotIndex];
-    var drawPos = this.engine.skeleton.drawOrder ? this.engine.skeleton.drawOrder.indexOf(slot) : slotIndex;
+    var drawOrderList = this.engine.getDrawOrderSlots();
+    var drawPos = drawOrderList.indexOf(slot);
+    if (drawPos < 0) drawPos = slotIndex;
 
     // 1. Header Card
     var card = document.createElement('div');
@@ -1053,8 +1331,11 @@
     topLine.className = 'prop-header-top';
     topLine.innerHTML =
       '<span class="node-type-badge badge-slot">SLOT</span>' +
-      '<span class="prop-node-name" title="' + escapeAttr(data.name) + '">' + escapeHtml(data.name) + '</span>' +
-      '<span class="prop-node-idx">Draw #' + drawPos + '</span>';
+      '<span class="prop-node-name" title="' + escapeAttr(data.name) + '">' + escapeHtml(data.name) + '</span>';
+    var drawIdxSpan = document.createElement('span');
+    drawIdxSpan.className = 'prop-node-idx';
+    drawIdxSpan.textContent = 'Draw #' + drawPos;
+    topLine.appendChild(drawIdxSpan);
     card.appendChild(topLine);
 
     if (slot.bone && slot.bone.data) {
@@ -1243,9 +1524,227 @@
     secColor.content.appendChild(blendGrid);
     body.appendChild(secColor.el);
 
-    // 4. Attachment Geometry / Region Details
+    // 4. Attachment Geometry / Interactive Mesh Editor
+    var meshUiRefs = null;
     if (att) {
-      var secGeom = makePropSection(attType + ' Geometry');
+      var isMesh = (attType === 'Mesh' || attType === 'LinkedMesh');
+      var hasMeshOv = !!(this.engine.meshOverrides[slotIndex] || this.engine.meshConvertedAttachments[slotIndex]);
+      var secGeom = makePropSection(isMesh ? 'Mesh Editor & Geometry' : (attType + ' Geometry'), isMesh && hasMeshOv ? 'MODIFIED' : '');
+      if (isMesh && hasMeshOv && secGeom.badge) secGeom.badge.classList.add('badge-warn');
+
+      // Interactive Mesh Editing Controls
+      if (isMesh) {
+        var meshBox = document.createElement('div');
+        meshBox.className = 'mesh-editor-box';
+
+        var isMeshToolActive = (this.callbacks.getTransformTool && this.callbacks.getTransformTool() === 'mesh');
+        var toolRow = document.createElement('div');
+        toolRow.className = 'mesh-tool-row';
+
+        var btnEditMesh = makeMiniBtn(isMeshToolActive ? 'Editing Mesh (V)' : 'Edit Mesh (V)', function () {
+          if (self.callbacks.onRequestTransformTool) {
+            var cur = self.callbacks.getTransformTool ? self.callbacks.getTransformTool() : 'select';
+            self.callbacks.onRequestTransformTool(cur === 'mesh' ? 'select' : 'mesh');
+          }
+        });
+        btnEditMesh.classList.add(isMeshToolActive ? 'btn-primary' : 'btn-accent-soft');
+        toolRow.appendChild(btnEditMesh);
+
+        var btnKeyMesh = makeMiniBtn('Key Deform', function () {
+          if (self.callbacks.onKeyDeformNow) self.callbacks.onKeyDeformNow(slotIndex);
+        });
+        btnKeyMesh.title = 'Insert or update Deform keyframe in Dope Sheet at current frame';
+        toolRow.appendChild(btnKeyMesh);
+
+        var btnResetMesh = makeMiniBtn('Reset Mesh', function () {
+          if (self.callbacks.onPushUndo && self.engine.meshOverrides[slotIndex]) {
+            self.callbacks.onPushUndo({
+              type: 'mesh',
+              slotIndex: slotIndex,
+              prevOverride: Object.assign({}, self.engine.meshOverrides[slotIndex], { deform: self.engine.meshOverrides[slotIndex].deform.slice() })
+            });
+          }
+          self.engine.resetMeshOverride(slotIndex);
+          self.renderTree();
+          self.renderProperties();
+        });
+        btnResetMesh.classList.add('btn-warn');
+        if (!hasMeshOv) btnResetMesh.classList.add('hidden');
+        toolRow.appendChild(btnResetMesh);
+        meshBox.appendChild(toolRow);
+
+        // Soft Brush Radius Slider
+        var brushRow = document.createElement('div');
+        brushRow.className = 'mesh-brush-row';
+        var brushLbl = document.createElement('span');
+        brushLbl.className = 'inspector-lbl';
+        brushLbl.textContent = 'Soft Brush';
+        var brushSlider = document.createElement('input');
+        brushSlider.type = 'range';
+        brushSlider.min = '0';
+        brushSlider.max = '120';
+        brushSlider.step = '2';
+        brushSlider.value = String(Math.round(this.engine.meshBrushRadius || 0));
+        var brushVal = document.createElement('span');
+        brushVal.className = 'mono-code alpha-val';
+        brushVal.textContent = (this.engine.meshBrushRadius > 0) ? (Math.round(this.engine.meshBrushRadius) + 'px') : 'Off';
+        brushSlider.addEventListener('input', function () {
+          var r = parseFloat(brushSlider.value) || 0;
+          self.engine.meshBrushRadius = r;
+          brushVal.textContent = r > 0 ? (Math.round(r) + 'px') : 'Off';
+        });
+        brushRow.appendChild(brushLbl);
+        brushRow.appendChild(brushSlider);
+        brushRow.appendChild(brushVal);
+        meshBox.appendChild(brushRow);
+
+        // Vertex Selection Quick Buttons
+        var totalV = (att.worldVerticesLength || 0) >> 1;
+        var hullV = (att.hullLength || 0) >> 1;
+        var selRow = document.createElement('div');
+        selRow.className = 'mesh-sel-row';
+        var selCountSpan = document.createElement('span');
+        selCountSpan.className = 'mono-code muted';
+        selRow.appendChild(selCountSpan);
+
+        var applySel = function (indices) {
+          self.engine.setMeshSelection(slotIndex, indices);
+          if (self.callbacks.onRequestTransformTool && self.callbacks.getTransformTool && self.callbacks.getTransformTool() !== 'mesh') {
+            self.callbacks.onRequestTransformTool('mesh');
+          }
+          self.refreshMeshSelectionUI();
+          if (self.callbacks.onMeshSelectionChange) self.callbacks.onMeshSelectionChange();
+        };
+        selRow.appendChild(makeMiniBtn('All', function () {
+          var arr = []; for (var k = 0; k < totalV; k++) arr.push(k);
+          applySel(arr);
+        }));
+        selRow.appendChild(makeMiniBtn('Hull', function () {
+          var arr = []; for (var k = 0; k < hullV; k++) arr.push(k);
+          applySel(arr);
+        }));
+        if (totalV > hullV) {
+          selRow.appendChild(makeMiniBtn('Inner', function () {
+            var arr = []; for (var k = hullV; k < totalV; k++) arr.push(k);
+            applySel(arr);
+          }));
+        }
+        selRow.appendChild(makeMiniBtn('None', function () { applySel([]); }));
+        meshBox.appendChild(selRow);
+
+        // Single Selected Vertex World X / Y Direct Editor
+        var vertPosWrap = document.createElement('div');
+        vertPosWrap.className = 'inspector-vec2-row hidden';
+        var vertPosLbl = document.createElement('span');
+        vertPosLbl.className = 'inspector-lbl';
+        vertPosLbl.textContent = 'Vertex #0 World';
+        vertPosWrap.appendChild(vertPosLbl);
+        var vertPair = document.createElement('div');
+        vertPair.className = 'vec2-pair';
+
+        var makeVertAxis = function (axisText, axisCls) {
+          var w = document.createElement('label');
+          w.className = 'axis-field ' + axisCls;
+          var t = document.createElement('span');
+          t.className = 'axis-tag';
+          t.textContent = axisText;
+          var inp = document.createElement('input');
+          inp.type = 'number';
+          inp.step = '0.5';
+          inp.className = 'axis-input';
+          w.appendChild(t);
+          w.appendChild(inp);
+          return { wrap: w, input: inp };
+        };
+        var vxField = makeVertAxis('X', 'axis-x');
+        var vyField = makeVertAxis('Y', 'axis-y');
+        var commitSingleVertexPos = function () {
+          var selIds = self.engine.getSelectedMeshVertexIndices(slotIndex);
+          if (selIds.length !== 1) return;
+          var nx = parseFloat(vxField.input.value);
+          var ny = parseFloat(vyField.input.value);
+          if (!isFinite(nx) || !isFinite(ny)) return;
+          var res = self.engine.setMeshVertexWorldPosition(slotIndex, selIds[0], nx, ny);
+          if (res) self._handleMeshMutationResult(res);
+        };
+        vxField.input.addEventListener('change', commitSingleVertexPos);
+        vyField.input.addEventListener('change', commitSingleVertexPos);
+        vertPair.appendChild(vxField.wrap);
+        vertPair.appendChild(vyField.wrap);
+        vertPosWrap.appendChild(vertPair);
+        meshBox.appendChild(vertPosWrap);
+
+        // Nudge ΔX / ΔY Row
+        var nudgeRow = document.createElement('div');
+        nudgeRow.className = 'mesh-nudge-row';
+        var dxInp = document.createElement('input');
+        dxInp.type = 'number'; dxInp.step = '1'; dxInp.value = '0'; dxInp.className = 'num-input'; dxInp.title = 'Delta X (world px)';
+        var dyInp = document.createElement('input');
+        dyInp.type = 'number'; dyInp.step = '1'; dyInp.value = '0'; dyInp.className = 'num-input'; dyInp.title = 'Delta Y (world px)';
+        var btnNudge = makeMiniBtn('Move Δ', function () {
+          var dx = parseFloat(dxInp.value) || 0;
+          var dy = parseFloat(dyInp.value) || 0;
+          if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return;
+          var res = self.engine.transformMeshVertices(slotIndex, { type: 'nudge', dx: dx, dy: dy });
+          if (res) self._handleMeshMutationResult(res);
+        });
+        nudgeRow.appendChild(dxInp);
+        nudgeRow.appendChild(dyInp);
+        nudgeRow.appendChild(btnNudge);
+        meshBox.appendChild(nudgeRow);
+
+        // Quick Sculpt Operations Grid
+        var opsGrid = document.createElement('div');
+        opsGrid.className = 'mesh-ops-grid';
+        var runMeshOp = function (op) {
+          var res = self.engine.transformMeshVertices(slotIndex, op);
+          if (res) self._handleMeshMutationResult(res);
+        };
+        opsGrid.appendChild(makeMiniBtn('Scale -5%', function () { runMeshOp({ type: 'scale', sx: 0.95, sy: 0.95 }); }));
+        opsGrid.appendChild(makeMiniBtn('Scale +5%', function () { runMeshOp({ type: 'scale', sx: 1.05, sy: 1.05 }); }));
+        opsGrid.appendChild(makeMiniBtn('Rot -5°', function () { runMeshOp({ type: 'rotate', angleDeg: -5 }); }));
+        opsGrid.appendChild(makeMiniBtn('Rot +5°', function () { runMeshOp({ type: 'rotate', angleDeg: 5 }); }));
+        opsGrid.appendChild(makeMiniBtn('Smooth', function () { runMeshOp({ type: 'smooth', factor: 0.45 }); }));
+        opsGrid.appendChild(makeMiniBtn('Reset Sel', function () { runMeshOp({ type: 'resetSelected' }); }));
+        meshBox.appendChild(opsGrid);
+
+        secGeom.content.appendChild(meshBox);
+
+        meshUiRefs = {
+          slotIndex: slotIndex,
+          attachment: att,
+          totalVerts: totalV,
+          btnEditMesh: btnEditMesh,
+          btnResetMesh: btnResetMesh,
+          badge: secGeom.badge,
+          selCountSpan: selCountSpan,
+          vertPosWrap: vertPosWrap,
+          vertPosLbl: vertPosLbl,
+          vxInput: vxField.input,
+          vyInput: vyField.input
+        };
+      } else if (attType === 'Region' && att.region) {
+        // One-click Convert Region -> Editable Grid Mesh!
+        var convRow = document.createElement('div');
+        convRow.className = 'mesh-convert-row';
+        var gridSel = document.createElement('select');
+        gridSel.className = 'mini-select';
+        gridSel.innerHTML = '<option value="2">2×2 Mesh</option><option value="3" selected>3×3 Mesh</option><option value="4">4×4 Mesh</option>';
+        var btnConvert = makeMiniBtn('Convert to Editable Mesh', function () {
+          var g = parseInt(gridSel.value, 10) || 3;
+          var mesh = self.engine.convertRegionSlotToMesh(slotIndex, g, g);
+          if (mesh) {
+            if (self.callbacks.onRequestTransformTool) self.callbacks.onRequestTransformTool('mesh');
+            self.renderTree();
+            self.renderProperties();
+          }
+        });
+        btnConvert.classList.add('btn-accent-soft');
+        convRow.appendChild(gridSel);
+        convRow.appendChild(btnConvert);
+        secGeom.content.appendChild(convRow);
+      }
+
       var gGrid = document.createElement('div');
       gGrid.className = 'prop-kv-grid';
 
@@ -1254,7 +1753,7 @@
         addKvCell(gGrid, 'Rotation', fmt(att.rotation) + '°');
         addKvCell(gGrid, 'Scale X / Y', fmt(att.scaleX) + ', ' + fmt(att.scaleY));
         addKvCell(gGrid, 'Size (W×H)', fmt(att.width, 1) + ' × ' + fmt(att.height, 1));
-      } else if (attType === 'Mesh' || attType === 'LinkedMesh') {
+      } else if (isMesh) {
         var vCount = (att.worldVerticesLength || 0) >> 1;
         var tCount = att.triangles ? Math.floor(att.triangles.length / 3) : 0;
         var hCount = (att.hullLength || 0) >> 1;
@@ -1304,6 +1803,7 @@
       type: 'slot',
       slot: slot,
       slotIndex: slotIndex,
+      drawIdxSpan: drawIdxSpan,
       lastAttName: att ? att.name : '',
       attNameCell: attNameCell,
       attPathCell: attPathCell,
@@ -1312,8 +1812,77 @@
       alphaSlider: alphaSlider,
       alphaLabel: alphaLabel,
       rgbaCell: rgbaCell,
-      parentBoneEls: parentBoneEls
+      parentBoneEls: parentBoneEls,
+      meshUiRefs: meshUiRefs
     };
+    if (meshUiRefs) this.refreshMeshSelectionUI();
+  };
+
+  SpineNodeInspector.prototype._handleMeshMutationResult = function (res) {
+    if (!res) return;
+    if (this.callbacks.isAutoKeyEnabled && this.callbacks.isAutoKeyEnabled() &&
+        this.callbacks.onAutoKeyDeform && this.engine.currentAnimation) {
+      if (res.prevOverride) {
+        this.engine.meshOverrides[res.slotIndex] = Object.assign({}, res.prevOverride, { deform: res.prevOverride.deform.slice() });
+      } else {
+        delete this.engine.meshOverrides[res.slotIndex];
+      }
+      this.callbacks.onAutoKeyDeform(res.slotIndex, res.attachment, res.nextDeform, true);
+    } else if (this.callbacks.onPushUndo) {
+      this.callbacks.onPushUndo({
+        type: 'mesh',
+        slotIndex: res.slotIndex,
+        prevOverride: res.prevOverride
+      });
+    }
+    this.renderTree();
+    this.refreshMeshSelectionUI();
+    this._syncToolbarBadges();
+  };
+
+  SpineNodeInspector.prototype.refreshMeshToolState = function () {
+    var refs = this._liveRefs;
+    if (!refs || refs.type !== 'slot' || !refs.meshUiRefs) return;
+    var m = refs.meshUiRefs;
+    var isActive = !!(this.callbacks.getTransformTool && this.callbacks.getTransformTool() === 'mesh');
+    m.btnEditMesh.textContent = isActive ? 'Editing Mesh (V)' : 'Edit Mesh (V)';
+    m.btnEditMesh.classList.toggle('btn-primary', isActive);
+    m.btnEditMesh.classList.toggle('btn-accent-soft', !isActive);
+  };
+
+  SpineNodeInspector.prototype.refreshMeshSelectionUI = function () {
+    var refs = this._liveRefs;
+    if (!refs || refs.type !== 'slot' || !refs.meshUiRefs || !this.engine || !this.engine.skeleton) return;
+    var m = refs.meshUiRefs;
+    var selIds = this.engine.getSelectedMeshVertexIndices(m.slotIndex);
+    var hasOv = !!(this.engine.meshOverrides[m.slotIndex] || this.engine.meshConvertedAttachments[m.slotIndex]);
+
+    if (m.selCountSpan) {
+      m.selCountSpan.textContent = selIds.length + ' / ' + m.totalVerts + ' sel';
+    }
+    if (m.btnResetMesh) {
+      m.btnResetMesh.classList.toggle('hidden', !hasOv);
+    }
+    if (m.badge) {
+      m.badge.textContent = hasOv ? 'MODIFIED' : '';
+      m.badge.classList.toggle('badge-warn', hasOv);
+    }
+    if (m.vertPosWrap) {
+      if (selIds.length === 1) {
+        var vi = selIds[0];
+        var wv = this.engine.getMeshWorldVertices(refs.slot, m.attachment);
+        if (wv && vi * 2 + 1 < wv.length) {
+          m.vertPosWrap.classList.remove('hidden');
+          m.vertPosLbl.textContent = 'Vertex #' + vi + ' (World)';
+          var activeEl = document.activeElement;
+          if (activeEl !== m.vxInput) m.vxInput.value = fmt(wv[vi * 2], 2);
+          if (activeEl !== m.vyInput) m.vyInput.value = fmt(wv[vi * 2 + 1], 2);
+        }
+      } else {
+        m.vertPosWrap.classList.add('hidden');
+      }
+    }
+    this.refreshMeshToolState();
   };
 
   SpineNodeInspector.prototype._renderConstraintProperties = function (body, sel) {
@@ -1436,6 +2005,15 @@
       }
     }
 
+    // 1b. Keep Draw Order panel synced if an animation mutates DrawOrderTimeline live
+    if (this.treeMode === 'drawOrder' && !this._drawOrderDrag && !this._editingDrawIdx) {
+      var liveOrder = this.engine.getDrawOrderIndices();
+      var liveSig = liveOrder.slice().reverse().join(',');
+      if (liveSig !== this._lastDrawOrderSig) {
+        this.renderTree();
+      }
+    }
+
     var refs = this._liveRefs;
     if (!refs) return;
 
@@ -1522,6 +2100,14 @@
       if (refs.alphaSlider && activeEl !== refs.alphaSlider) refs.alphaSlider.value = String(clamp01(col.a));
       if (refs.alphaLabel) refs.alphaLabel.textContent = Math.round(clamp01(col.a) * 100) + '%';
       if (refs.rgbaCell) refs.rgbaCell.textContent = fmt(col.r) + ', ' + fmt(col.g) + ', ' + fmt(col.b) + ', ' + fmt(col.a);
+
+      if (refs.drawIdxSpan) {
+        var curDrawPos = this.engine.getDrawOrderSlots().indexOf(slot);
+        if (curDrawPos >= 0) refs.drawIdxSpan.textContent = 'Draw #' + curDrawPos;
+      }
+      if (refs.meshUiRefs) {
+        this.refreshMeshSelectionUI();
+      }
 
       if (refs.parentBoneEls && refs.parentBoneEls.bone) {
         var pb = refs.parentBoneEls.bone;

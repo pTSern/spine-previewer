@@ -9,15 +9,15 @@
 <body>
   <div id="app" class="app-shell">
     <!-- Top Bar -->
-    <header class="topbar">
+    <header class="topbar" data-icon-collapse="topbar">
       <div class="topbar-left">
         <button id="btnToggleTree" class="btn btn-icon active" title="Toggle Node Tree / Hierarchy (T)">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M4 6h16M4 12h10M4 18h14" stroke-linecap="round" />
           </svg>
         </button>
         <button id="btnToggleDopeSheet" class="btn btn-icon" title="Toggle Spine Dope Sheet Panel (D)">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <rect x="3" y="4" width="18" height="16" rx="2" />
             <path d="M3 10h18M9 10v10" />
             <path d="M13 15l2-2 2 2-2 2-2-2z" fill="currentColor" stroke="none" />
@@ -31,7 +31,7 @@
             <circle cx="12" cy="19" r="2.2" />
             <path d="M12 7.2v9.6M10.4 6.5 7.9 10.3M13.6 6.5l2.5 3.8M8 13.5l2.6 3.9M16 13.5l-2.6 3.9" />
           </svg>
-          <span class="brand-name">Spine Preview</span>
+          <span class="brand-name btn-label">Spine Preview</span>
         </div>
         <div class="divider-v"></div>
         <div id="activeSkeletonTitle" class="active-title muted">No skeleton loaded</div>
@@ -42,13 +42,27 @@
       <div class="topbar-center">
         <div class="mode-switcher" role="tablist" aria-label="Workspace view">
           <button id="btnModeAnimation" class="mode-btn active" data-mode="animation" title="Spine Animator Viewport (1)">
-            Animation
+            <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="6 4 20 12 6 20 6 4" />
+            </svg>
+            <span class="btn-label">Animation</span>
           </button>
           <button id="btnModeAtlas" class="mode-btn" data-mode="atlas" title="Preview Atlas Image &amp; Regions (2)">
-            Atlas
+            <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="8" height="8" rx="1" />
+              <rect x="13" y="3" width="8" height="8" rx="1" />
+              <rect x="3" y="13" width="8" height="8" rx="1" />
+              <rect x="13" y="13" width="8" height="8" rx="1" />
+            </svg>
+            <span class="btn-label">Atlas</span>
           </button>
           <button id="btnModeBake" class="mode-btn mode-btn-bake" data-mode="bake" title="Bake &amp; Inspect Every Spine Part (3)">
-            <span>Baked Parts</span>
+            <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2 2 7l10 5 10-5-10-5z" />
+              <path d="m2 17 10 5 10-5" />
+              <path d="m2 12 10 5 10-5" />
+            </svg>
+            <span class="btn-label">Baked Parts</span>
             <span id="bakeModeBadge" class="mode-badge hidden"></span>
             <span id="bakeModeProgress" class="mode-progress"></span>
           </button>
@@ -57,7 +71,7 @@
 
       <div class="topbar-right">
         <label class="runtime-picker" title="Auto-detect version from JSON/.skel or override runtime">
-          <span>Runtime</span>
+          <span class="btn-label">Runtime</span>
           <select id="runtimeOverride">
             <option value="auto">Auto</option>
             <option value="3.5">3.5</option>
@@ -72,16 +86,23 @@
         </label>
 
         <button id="btnOpenFiles" class="btn btn-secondary" title="Select .json/.skel, .atlas, and texture files">
-          Open Files
+          <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+            <polyline points="14 2 14 8 20 8" />
+          </svg>
+          <span class="btn-label">Open Files</span>
         </button>
         <button id="btnOpenFolder" class="btn btn-secondary" title="Open a folder containing Spine assets">
-          Open Folder
+          <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
+          </svg>
+          <span class="btn-label">Open Folder</span>
         </button>
         <button id="btnExportZip" class="btn btn-primary btn-export" title="Export modified Spine assets &amp; changes as .zip (Ctrl+S)" disabled>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
-          <span>Export</span>
+          <span class="btn-label">Export</span>
           <span id="exportChangeBadge" class="export-badge hidden">0</span>
         </button>
         <button id="btnScreenshot" class="btn btn-icon" title="Save PNG screenshot" disabled>
@@ -119,12 +140,31 @@
 
         <div class="tree-toolbar">
           <input id="treeSearch" class="search-input" type="text" placeholder="Filter bones, slots, parts..." />
-          <div class="tree-toolbar-actions">
-            <button id="treeToggleSlots" class="btn btn-xs active" type="button" title="Show slots inside bone hierarchy">Slots</button>
-            <button id="btnTreeExpandAll" class="btn btn-xs" type="button" title="Expand all bones">Expand</button>
-            <button id="btnTreeCollapseAll" class="btn btn-xs" type="button" title="Collapse all bones">Collapse</button>
-            <button id="btnTreeResetVis" class="btn btn-xs btn-warn hidden" type="button" title="Show all hidden/soloed slots">Reset Vis</button>
-            <button id="btnResetAllOverrides" class="btn btn-xs btn-warn hidden" type="button" title="Reset all bone &amp; slot overrides">Reset Pose</button>
+          <div class="tree-toolbar-actions" data-icon-collapse="tree">
+            <button id="treeToggleSlots" class="btn btn-xs active" type="button" title="Show slots inside bone hierarchy">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="4" width="16" height="16" rx="3" /><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none" /></svg>
+              <span class="btn-label">Slots</span>
+            </button>
+            <button id="btnTreeExpandAll" class="btn btn-xs" type="button" title="Expand all bones">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 15 5 5 5-5M7 9l5-5 5 5" /></svg>
+              <span class="btn-label">Expand</span>
+            </button>
+            <button id="btnTreeCollapseAll" class="btn btn-xs" type="button" title="Collapse all bones">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 20 5-5 5 5M7 4l5 5 5-5" /></svg>
+              <span class="btn-label">Collapse</span>
+            </button>
+            <button id="btnTreeResetVis" class="btn btn-xs btn-warn hidden" type="button" title="Show all hidden/soloed slots">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z" /><circle cx="12" cy="12" r="3" /></svg>
+              <span class="btn-label">Reset Vis</span>
+            </button>
+            <button id="btnTreeResetOrder" class="btn btn-xs btn-warn hidden" type="button" title="Reset Draw Order back to setup/animation order">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M7 12h10M11 18h6" /><path d="M3 12l2-2 2 2" /></svg>
+              <span class="btn-label">Reset Order</span>
+            </button>
+            <button id="btnResetAllOverrides" class="btn btn-xs btn-warn hidden" type="button" title="Reset all bone, slot, mesh &amp; draw-order overrides">
+              <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8" /><path d="M3 3v5h5" /></svg>
+              <span class="btn-label">Reset Pose</span>
+            </button>
           </div>
         </div>
 
@@ -195,41 +235,53 @@
             </div>
 
             <!-- Cocos-Style Transform Mode Toolbar (Left-Mouse Edit / Middle-Mouse Camera Grip) -->
-            <div id="transformToolbar" class="hud hud-top-center transform-toolbar hidden" role="toolbar" aria-label="Transform tools">
+            <div id="transformToolbar" class="hud hud-top-center transform-toolbar hidden" data-icon-collapse="transform" role="toolbar" aria-label="Transform tools">
               <button class="tool-btn active" data-tool="select" title="Select Bone/Slot (Q) · Middle-Mouse to Grip/Pan">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <path d="M5 3l14 9-6.5 1.8L9 20.5 5 3z" stroke-linejoin="round" />
                 </svg>
-                <span>Select</span>
+                <span class="btn-label">Select</span>
               </button>
               <button class="tool-btn" data-tool="translate" title="Position / Move Tool (W) · Left-Drag bone X/Y · Shift snaps 5px">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <path d="M12 2v20M2 12h20M12 2l-3 3M12 2l3 3M12 22l-3-3M12 22l3-3M2 12l3-3M2 12l3 3M22 12l-3-3M22 12l-3 3" stroke-linecap="round" stroke-linejoin="round" />
                 </svg>
-                <span>Position</span>
+                <span class="btn-label">Position</span>
               </button>
               <button class="tool-btn" data-tool="rotate" title="Rotation Tool (E) · Left-Drag ring to rotate · Shift snaps 15°">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <path d="M21 12a9 9 0 1 1-2.64-6.36" stroke-linecap="round" />
                   <path d="M21 3v6h-6" stroke-linecap="round" stroke-linejoin="round" />
                 </svg>
-                <span>Rotate</span>
+                <span class="btn-label">Rotate</span>
               </button>
               <button class="tool-btn" data-tool="scale" title="Scale Tool (S) · Left-Drag X/Y or center uniform · Shift snaps 0.1">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <path d="M4 20V6m0 14h14M10 14l8-8" stroke-linecap="round" />
                   <rect x="2" y="3" width="4" height="4" rx="0.8" fill="currentColor" stroke="none" />
                   <rect x="17" y="18" width="4" height="4" rx="0.8" fill="currentColor" stroke="none" />
                   <rect x="16" y="4" width="4" height="4" rx="0.8" fill="currentColor" stroke="none" />
                 </svg>
-                <span>Scale</span>
+                <span class="btn-label">Scale</span>
               </button>
               <button class="tool-btn" data-tool="shear" title="Shear Tool (H) · Left-Drag X/Y handles to skew · Shift snaps 5°">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                   <polygon points="8,5 20,5 16,19 4,19" stroke-linejoin="round" />
                   <path d="M6 12h12" stroke-dasharray="2 2" />
                 </svg>
-                <span>Shear</span>
+                <span class="btn-label">Shear</span>
+              </button>
+              <button class="tool-btn" data-tool="mesh" title="Edit Mesh Vertices (V) · Drag vertices · Shift/Ctrl+Click or Box-Drag multi-select · Shift snaps">
+                <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">
+                  <polygon points="4,5 20,4 19,19 5,20" />
+                  <path d="M4 5l15 14M20 4 5 20" opacity="0.7" />
+                  <circle cx="4" cy="5" r="1.8" fill="currentColor" stroke="none" />
+                  <circle cx="20" cy="4" r="1.8" fill="currentColor" stroke="none" />
+                  <circle cx="19" cy="19" r="1.8" fill="currentColor" stroke="none" />
+                  <circle cx="5" cy="20" r="1.8" fill="currentColor" stroke="none" />
+                  <circle cx="12" cy="12" r="2" fill="#fbbf24" stroke="none" />
+                </svg>
+                <span class="btn-label">Mesh</span>
               </button>
               <div class="divider-v"></div>
               <span id="gizmoTargetLabel" class="gizmo-target-label muted">Pick a bone</span>
@@ -261,7 +313,7 @@
           </div>
 
           <!-- Transport / Timeline Bar -->
-          <div class="transport-bar">
+          <div class="transport-bar" data-icon-collapse="transport">
             <div class="transport-controls">
               <button id="btnStepBack" class="t-btn" title="Previous frame (←)" disabled>
                 <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg>
@@ -297,8 +349,13 @@
             <div class="divider-v"></div>
 
             <button id="btnTransportDopeSheet" class="btn btn-xs ds-toggle-btn" type="button" title="Toggle Spine Dope Sheet Panel (D)">
-              <span class="ds-toggle-diamond">◆</span>
-              <span>Dope Sheet</span>
+              <svg class="btn-svg ds-toggle-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3 7h18M3 17h18" opacity="0.45" />
+                <polygon points="8,4 11,7 8,10 5,7" fill="#fbbf24" stroke="none" />
+                <polygon points="16,14 19,17 16,20 13,17" fill="#38bdf8" stroke="none" />
+                <polygon points="16,4 19,7 16,10 13,7" fill="#4ade80" stroke="none" />
+              </svg>
+              <span class="btn-label">Dope Sheet</span>
               <span id="dopeSheetKeyBadge" class="ds-key-badge hidden">0</span>
             </button>
           </div>
@@ -310,40 +367,138 @@
           <section id="dopeSheetDock" class="dope-sheet-dock hidden" aria-label="Spine Dope Sheet">
             <!-- Dope Sheet Header Toolbar -->
             <div class="ds-toolbar">
-              <div class="ds-toolbar-left">
+              <div class="ds-toolbar-left" data-icon-collapse="ds-left">
                 <span class="ds-title">Dope Sheet</span>
                 <span id="dsAnimBadge" class="ds-anim-badge hidden"></span>
                 <span id="dsAnimStats" class="ds-anim-stats">No animation</span>
                 <div class="divider-v ds-div"></div>
                 <button id="btnDsAutoKey" class="btn btn-xs ds-autokey-btn" type="button" title="Auto-Key: edits via gizmos or Properties automatically insert/update keyframes at playhead">
-                  <span class="ds-rec-dot"></span><span>Auto Key</span>
+                  <svg class="btn-svg ds-rec-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <circle cx="12" cy="12" r="8" />
+                    <circle class="ds-rec-core" cx="12" cy="12" r="4" fill="currentColor" stroke="none" />
+                  </svg>
+                  <span class="btn-label">Auto Key</span>
                 </button>
-                <button id="btnDsKeyNow" class="btn btn-xs btn-accent-soft" type="button" title="Key all modified overrides or selected bone/slot at current frame (K)">+ Key</button>
-                <button id="btnDsAddTrack" class="btn btn-xs" type="button" title="Add new bone, slot, or event track at current frame">+ Track ▾</button>
-                <button id="btnDsRetime" class="btn btn-xs" type="button" title="Quick animation timing: stretch, compress, shift, or reverse">Retime ▾</button>
+                <button id="btnDsKeyNow" class="btn btn-xs btn-accent-soft" type="button" title="Key all modified overrides or selected bone/slot at current frame (K)">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <polygon points="12,3 20,12 12,21 4,12" />
+                    <path d="M12 8v8M8 12h8" />
+                  </svg>
+                  <span class="btn-label">Key</span>
+                </button>
+                <button id="btnDsAddTrack" class="btn btn-xs" type="button" title="Add new bone, slot, or event track at current frame">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 6h12M3 12h9M3 18h9M17 11v8M13 15h8" />
+                  </svg>
+                  <span class="btn-label">Track ▾</span>
+                </button>
+                <button id="btnDsRetime" class="btn btn-xs" type="button" title="Quick animation timing: stretch, compress, shift, or reverse">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="9" />
+                    <path d="M12 7v5l3 2" />
+                  </svg>
+                  <span class="btn-label">Retime ▾</span>
+                </button>
               </div>
 
-              <div class="ds-toolbar-right">
+              <div class="ds-toolbar-right" data-icon-collapse="ds-right">
                 <input id="dsSearch" class="search-input ds-search" type="text" placeholder="Filter bone/slot..." />
-                <button id="btnDsFilterSelected" class="btn btn-xs" type="button" title="Show only tracks for the selected bone/slot">Selected</button>
-                <button id="btnDsLock" class="btn btn-xs" type="button" title="Lock Dope Sheet to current selection">Lock</button>
+                <button id="btnDsFilterSelected" class="btn btn-xs active" type="button" title="Focus Mode: clicking a bone shows ONLY that bone and its direct child slots (toggle off for all tracks)">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="6" />
+                    <path d="M12 2v4M12 18v4M2 12h4M18 12h4" />
+                  </svg>
+                  <span class="btn-label">Focus</span>
+                </button>
+                <button id="btnDsLock" class="btn btn-xs" type="button" title="Lock Dope Sheet to current selection">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="5" y="11" width="14" height="10" rx="2" />
+                    <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                  </svg>
+                  <span class="btn-label">Lock</span>
+                </button>
                 <div class="ds-cat-group" title="Toggle track categories">
-                  <button id="btnDsCatBones" class="btn btn-xs active" type="button">Bones</button>
-                  <button id="btnDsCatSlots" class="btn btn-xs active" type="button">Slots</button>
-                  <button id="btnDsCatOther" class="btn btn-xs active" type="button">Other</button>
+                  <button id="btnDsCatBones" class="btn btn-xs active" type="button" title="Toggle Bone tracks">
+                    <svg class="btn-svg ds-svg-bone" viewBox="0 0 24 24" fill="currentColor">
+                      <path d="M6.4 3.8a3 3 0 1 1 3.1 4.9l6.1 6.1a3 3 0 1 1-2.2 5.1 3 3 0 0 1-2.9-2.9l-6.1-6.1a3 3 0 1 1 2-7.1z" />
+                    </svg>
+                    <span class="btn-label">Bones</span>
+                  </button>
+                  <button id="btnDsCatSlots" class="btn btn-xs active" type="button" title="Toggle Slot tracks">
+                    <svg class="btn-svg ds-svg-slot" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                      <rect x="4" y="4" width="16" height="16" rx="3" />
+                      <circle cx="12" cy="12" r="3" fill="currentColor" stroke="none" />
+                    </svg>
+                    <span class="btn-label">Slots</span>
+                  </button>
+                  <button id="btnDsCatOther" class="btn btn-xs active" type="button" title="Toggle Events, Draw Order &amp; Constraint tracks">
+                    <svg class="btn-svg ds-svg-other" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+                    </svg>
+                    <span class="btn-label">Other</span>
+                  </button>
                 </div>
-                <button id="btnDsExpandAll" class="btn btn-xs" type="button" title="Expand all track groups">Exp</button>
-                <button id="btnDsCollapseAll" class="btn btn-xs" type="button" title="Collapse all track groups">Col</button>
+                <button id="btnDsExpandAll" class="btn btn-xs" type="button" title="Expand all track groups">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="m7 15 5 5 5-5M7 9l5-5 5 5" />
+                  </svg>
+                  <span class="btn-label">Exp</span>
+                </button>
+                <button id="btnDsCollapseAll" class="btn btn-xs" type="button" title="Collapse all track groups">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="m7 20 5-5 5 5M7 4l5 5 5-5" />
+                  </svg>
+                  <span class="btn-label">Col</span>
+                </button>
                 <div class="divider-v ds-div"></div>
-                <button id="btnDsSnap" class="btn btn-xs active" type="button" title="Snap keyframes to 30fps frames (hold Alt while dragging for free timing)">Snap</button>
-                <button id="btnDsZoomOut" class="btn btn-xs" type="button" title="Zoom out timeline">−</button>
-                <button id="btnDsZoomFit" class="btn btn-xs" type="button" title="Fit animation to timeline width">Fit</button>
-                <button id="btnDsZoomIn" class="btn btn-xs" type="button" title="Zoom in timeline">+</button>
+                <button id="btnDsSnap" class="btn btn-xs active" type="button" title="Snap keyframes to 30fps frames (hold Alt while dragging for free timing)">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M6 4v8a6 6 0 0 0 12 0V4" />
+                    <path d="M4 4h4M16 4h4M6 8h2M16 8h2" />
+                  </svg>
+                  <span class="btn-label">Snap</span>
+                </button>
+                <button id="btnDsZoomOut" class="btn btn-xs btn-icon-xs" type="button" title="Zoom out timeline">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                    <path d="M5 12h14" />
+                  </svg>
+                </button>
+                <button id="btnDsZoomFit" class="btn btn-xs" type="button" title="Fit animation to timeline width">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />
+                  </svg>
+                  <span class="btn-label">Fit</span>
+                </button>
+                <button id="btnDsZoomIn" class="btn btn-xs btn-icon-xs" type="button" title="Zoom in timeline">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                    <path d="M12 5v14M5 12h14" />
+                  </svg>
+                </button>
                 <div class="divider-v ds-div"></div>
-                <button id="btnDsUndo" class="btn btn-xs" type="button" title="Undo Dope Sheet edit (Ctrl+Z)" disabled>↺</button>
-                <button id="btnDsRedo" class="btn btn-xs" type="button" title="Redo Dope Sheet edit (Ctrl+Y)" disabled>↻</button>
-                <button id="btnDsResetAnim" class="btn btn-xs btn-warn hidden" type="button" title="Revert all Dope Sheet edits on current animation">Reset</button>
-                <button id="btnCloseDopeSheet" class="btn btn-xs" type="button" title="Hide Dope Sheet (D)">✕</button>
+                <button id="btnDsUndo" class="btn btn-xs btn-icon-xs" type="button" title="Undo Dope Sheet edit (Ctrl+Z)" disabled>
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M9 14 4 9l5-5" />
+                    <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+                  </svg>
+                </button>
+                <button id="btnDsRedo" class="btn btn-xs btn-icon-xs" type="button" title="Redo Dope Sheet edit (Ctrl+Y)" disabled>
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="m15 14 5-5-5-5" />
+                    <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />
+                  </svg>
+                </button>
+                <button id="btnDsResetAnim" class="btn btn-xs btn-warn hidden" type="button" title="Revert all Dope Sheet edits on current animation">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+                    <path d="M3 3v5h5" />
+                  </svg>
+                  <span class="btn-label">Reset</span>
+                </button>
+                <button id="btnCloseDopeSheet" class="btn btn-xs btn-icon-xs" type="button" title="Hide Dope Sheet (D)">
+                  <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                    <path d="M18 6 6 18M6 6l12 12" />
+                  </svg>
+                </button>
               </div>
             </div>
 
@@ -351,7 +506,7 @@
             <div class="ds-body">
               <div id="dsTreePane" class="ds-tree-pane">
                 <div class="ds-tree-header">
-                  <span>Tracks</span>
+                  <span id="dsTreeHeaderTitle">Tracks</span>
                   <span class="muted">Live · Key</span>
                 </div>
                 <div id="dsTreeScroll" class="ds-tree-scroll">
@@ -370,7 +525,7 @@
             </div>
 
             <!-- Quick Keyframe Property & Curve Inspector Strip -->
-            <div id="dsKeyInspector" class="ds-key-inspector">
+            <div id="dsKeyInspector" class="ds-key-inspector" data-icon-collapse="ds-inspector">
               <span class="ds-ki-hint">Load a skeleton to inspect &amp; edit animation keyframes.</span>
             </div>
 
@@ -645,8 +800,8 @@
               <div><kbd>F</kbd> Focus camera on selected node</div>
               <div><kbd>R</kbd> Reset camera / Fit</div>
               <div><kbd>B</kbd> Toggle Bones · <kbd>M</kbd> Toggle Mesh</div>
-              <div><kbd>Q</kbd> Select · <kbd>W</kbd> Position · <kbd>E</kbd> Rotate · <kbd>S</kbd> Scale · <kbd>H</kbd> Shear</div>
-              <div><kbd>LMB Drag</kbd> Edit Transform · <kbd>Shift</kbd> Snap · <kbd>MMB Drag</kbd> Camera Grip</div>
+              <div><kbd>Q</kbd> Select · <kbd>W</kbd> Position · <kbd>E</kbd> Rotate · <kbd>S</kbd> Scale · <kbd>H</kbd> Shear · <kbd>V</kbd> Mesh</div>
+              <div><kbd>LMB Drag</kbd> Edit Transform / Mesh Verts · <kbd>Shift</kbd> Snap · <kbd>MMB Drag</kbd> Camera Grip</div>
               <div><kbd>Ctrl+Z</kbd> / <kbd>Ctrl+Y</kbd> Undo / Redo · <kbd>Ctrl+S</kbd> Export .zip</div>
             </div>
           </div>

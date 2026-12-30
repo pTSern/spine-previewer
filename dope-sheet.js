@@ -104,7 +104,11 @@
     if (pt === 'rgba2' || pt === 'twocolor') return rgbToHex(v.r, v.g, v.b) + ' / ' + rgbToHex(v.r2, v.g2, v.b2);
     if (pt === 'event') return v.name || 'event';
     if (pt === 'drawOrder') return v.drawOrder ? 'custom' : 'setup';
-    if (pt === 'deform') return (v.vertices ? (v.vertices.length >> 1) + ' verts' : 'mesh');
+    if (pt === 'deform') {
+      var dAtt = (track.timeline && track.timeline.attachment) || track.attachment;
+      var vCnt = (dAtt && dAtt.worldVerticesLength) ? (dAtt.worldVerticesLength >> 1) : (v.vertices ? (v.vertices.length >> 1) : 0);
+      return vCnt > 0 ? (vCnt + ' verts') : 'mesh';
+    }
     return '';
   }
 
@@ -140,9 +144,11 @@
     // Editor modes & filters
     this.autoKey = false;
     this.snapToFps = true;
-    this.filterSelectedOnly = false;
+    this.filterSelectedOnly = true; // Default ON: clicking a bone compactly focuses on that bone + its direct child slots
     this.lockedFilter = false;
     this.lockedNode = null;
+    this._focusedNode = null;
+    this._unkeyedChildSlotsExpanded = false;
     this.searchQuery = '';
     this.catFilter = { bone: true, slot: true, other: true };
     this.collapsedGroups = {}; // groupKey -> true
@@ -307,8 +313,12 @@
 
     var btnSelOnly = $('btnDsFilterSelected');
     if (btnSelOnly) {
+      btnSelOnly.classList.toggle('active', this.filterSelectedOnly);
       btnSelOnly.addEventListener('click', function () {
         self.filterSelectedOnly = !self.filterSelectedOnly;
+        if (self.filterSelectedOnly && !self._focusedNode && self.engine && self.engine.selectedNode) {
+          self._focusedNode = Object.assign({}, self.engine.selectedNode);
+        }
         btnSelOnly.classList.toggle('active', self.filterSelectedOnly);
         self._rebuildVisibleRows();
         self._renderTree();
@@ -320,7 +330,12 @@
     if (btnLock) {
       btnLock.addEventListener('click', function () {
         self.lockedFilter = !self.lockedFilter;
-        self.lockedNode = self.lockedFilter ? (self.engine.selectedNode ? Object.assign({}, self.engine.selectedNode) : null) : null;
+        var baseNode = self._focusedNode || (self.engine ? self.engine.selectedNode : null);
+        self.lockedNode = self.lockedFilter ? (baseNode ? Object.assign({}, baseNode) : null) : null;
+        if (self.lockedFilter && self.lockedNode) {
+          self.filterSelectedOnly = true;
+          if (btnSelOnly) btnSelOnly.classList.add('active');
+        }
         btnLock.classList.toggle('active', self.lockedFilter);
         self._rebuildVisibleRows();
         self._renderTree();
@@ -479,6 +494,8 @@
     this.redoStack = [];
     this.lockedFilter = false;
     this.lockedNode = null;
+    this._focusedNode = null;
+    this._unkeyedChildSlotsExpanded = false;
     var btnLock = $('btnDsLock');
     if (btnLock) btnLock.classList.remove('active');
     this.refreshFromEngine(true);
@@ -493,13 +510,57 @@
     this.refreshFromEngine(true);
   };
 
-  SpineDopeSheet.prototype.onNodeSelected = function () {
-    if (!this.lockedFilter && this.filterSelectedOnly) {
+  SpineDopeSheet.prototype.onNodeSelected = function (sel, opts) {
+    var src = (opts && opts.source) || 'external';
+    // Avoid yanking the Dope Sheet focus while user is clicking/dragging a keyframe inside the Dope Sheet itself
+    if (src !== 'dopesheet') {
+      var prevKey = this._focusedNode ? (this._focusedNode.type + ':' + this._focusedNode.index) : '';
+      var nextKey = sel ? (sel.type + ':' + sel.index) : '';
+      if (prevKey !== nextKey) {
+        this._unkeyedChildSlotsExpanded = false;
+      }
+      this._focusedNode = sel ? Object.assign({}, sel) : null;
+    }
+
+    if (!this.lockedFilter && this.filterSelectedOnly && src !== 'dopesheet') {
+      this.scrollY = 0;
+      var treeScroll = $('dsTreeScroll');
+      if (treeScroll) treeScroll.scrollTop = 0;
       this._rebuildVisibleRows();
       this._renderTree();
     } else {
       this._highlightSelectedTreeOwner();
     }
+    this.requestRedraw();
+  };
+
+  SpineDopeSheet.prototype.focusOnNode = function (sel) {
+    this._focusedNode = sel ? Object.assign({}, sel) : null;
+    this._unkeyedChildSlotsExpanded = false;
+    if (sel) {
+      this.filterSelectedOnly = true;
+      var btnSelOnly = $('btnDsFilterSelected');
+      if (btnSelOnly) btnSelOnly.classList.add('active');
+    }
+    this.scrollY = 0;
+    var treeScroll = $('dsTreeScroll');
+    if (treeScroll) treeScroll.scrollTop = 0;
+    this._rebuildVisibleRows();
+    this._renderTree();
+    this.requestRedraw();
+  };
+
+  SpineDopeSheet.prototype.clearFocus = function () {
+    this.lockedFilter = false;
+    this.lockedNode = null;
+    this._focusedNode = null;
+    var btnLock = $('btnDsLock');
+    if (btnLock) btnLock.classList.remove('active');
+    this.scrollY = 0;
+    var treeScroll = $('dsTreeScroll');
+    if (treeScroll) treeScroll.scrollTop = 0;
+    this._rebuildVisibleRows();
+    this._renderTree();
     this.requestRedraw();
   };
 
@@ -617,33 +678,31 @@
         barBadge.classList.add('hidden');
       }
     }
+    if (typeof global.__REFRESH_ICON_COLLAPSE__ === 'function') {
+      global.__REFRESH_ICON_COLLAPSE__();
+    }
   };
 
   // =========================================================================
-  // Row Model Construction (Summary -> Bone/Slot/Global Groups -> Tracks)
+  // Row Model Construction (Summary -> Focused Bone & Direct Child Slots OR All Tracks)
   // =========================================================================
+
+  SpineDopeSheet.prototype._getActiveFocusNode = function () {
+    if (this.lockedFilter && this.lockedNode) return this.lockedNode;
+    if (!this.filterSelectedOnly) return null;
+    return this._focusedNode || null;
+  };
 
   SpineDopeSheet.prototype._rebuildVisibleRows = function () {
     this.visibleRows = [];
-    if (!this.animName) return;
+    var hdrTitle = $('dsTreeHeaderTitle');
+    if (!this.animName) {
+      if (hdrTitle) hdrTitle.textContent = 'Tracks';
+      return;
+    }
 
     var q = this.searchQuery;
-    var activeSel = this.lockedFilter ? this.lockedNode : (this.engine ? this.engine.selectedNode : null);
-    var filterBySel = this.filterSelectedOnly && activeSel;
-
-    // Collect global summary key times across ALL tracks
-    var allSummaryTimes = collectUniqueTimes(this.tracks);
-    this.visibleRows.push({
-      kind: 'summary',
-      animName: this.animName,
-      keyTimes: allSummaryTimes,
-      totalKeys: this.tracks.reduce(function (acc, t) { return acc + t.keys.length; }, 0)
-    });
-
-    // Group tracks cleanly by (category, ownerIndex, ownerName) preserving skeleton hierarchy order
-    var groupMap = {};
-    var groupList = [];
-    var catOrder = { bone: 0, slot: 1, global: 2, constraint: 3, other: 4 };
+    var activeSel = this._getActiveFocusNode();
     var propOrder = {
       rotate: 0, translate: 1, translatex: 2, translatey: 3, scale: 4, scalex: 5, scaley: 6,
       shear: 7, shearx: 8, sheary: 9, inherit: 10,
@@ -651,59 +710,298 @@
       drawOrder: 0, event: 1
     };
 
-    for (var i = 0; i < this.tracks.length; i++) {
-      var tr = this.tracks[i];
+    var sortTracksByProp = function (arr) {
+      arr.sort(function (a, b) {
+        var pa = propOrder[a.propType] !== undefined ? propOrder[a.propType] : 50;
+        var pb = propOrder[b.propType] !== undefined ? propOrder[b.propType] : 50;
+        if (pa !== pb) return pa - pb;
+        return a.label.localeCompare(b.label);
+      });
+    };
 
-      // Category toggle filter
-      if (tr.category === 'bone' && !this.catFilter.bone) continue;
-      if (tr.category === 'slot' && !this.catFilter.slot) continue;
-      if (tr.category !== 'bone' && tr.category !== 'slot' && !this.catFilter.other) continue;
+    // -----------------------------------------------------------------------
+    // COMPACT BONE + DIRECT CHILD SLOTS FOCUS MODE (no child bones / no other nodes!)
+    // -----------------------------------------------------------------------
+    if (activeSel && activeSel.type === 'bone' && this.engine && this.engine.skeleton && this.engine.skeleton.bones[activeSel.index]) {
+      var boneIdx = activeSel.index;
+      var boneObj = this.engine.skeleton.bones[boneIdx];
+      var boneName = boneObj.data.name;
+      var allSlots = this.engine.skeleton.slots || [];
 
-      // Selected node filter (matches selected bone, its attached slots, or selected slot + its parent bone)
-      if (filterBySel) {
-        if (activeSel.type === 'bone') {
-          var isOwnBone = (tr.category === 'bone' && tr.ownerIndex === activeSel.index);
-          var isChildSlot = false;
-          if (tr.category === 'slot' && this.engine.skeleton && this.engine.skeleton.slots[tr.ownerIndex]) {
-            var sl = this.engine.skeleton.slots[tr.ownerIndex];
-            if (sl.bone && sl.bone.data && sl.bone.data.index === activeSel.index) isChildSlot = true;
-          }
-          if (!isOwnBone && !isChildSlot) continue;
-        } else if (activeSel.type === 'slot') {
-          var isOwnSlot = (tr.category === 'slot' && tr.ownerIndex === activeSel.index);
-          var isParentBone = false;
-          if (tr.category === 'bone' && this.engine.skeleton && this.engine.skeleton.slots[activeSel.index]) {
-            var selSlot = this.engine.skeleton.slots[activeSel.index];
-            if (selSlot.bone && selSlot.bone.data && selSlot.bone.data.index === tr.ownerIndex) isParentBone = true;
-          }
-          if (!isOwnSlot && !isParentBone) continue;
-        } else if (activeSel.type === 'constraint') {
-          if (tr.category !== 'constraint' || tr.ownerName !== activeSel.name) continue;
+      // Collect ONLY direct child slots of this exact bone (NOT child bones' slots!)
+      var directChildSlotIndices = [];
+      var directChildSlotSet = {};
+      for (var si = 0; si < allSlots.length; si++) {
+        var sl = allSlots[si];
+        if (sl && sl.bone && sl.bone.data && sl.bone.data.index === boneIdx) {
+          directChildSlotIndices.push(si);
+          directChildSlotSet[si] = true;
         }
       }
 
-      // Search query filter
+      var boneTracks = [];
+      var slotTracksByIndex = {};
+      var focusedTracks = [];
+
+      for (var ti = 0; ti < this.tracks.length; ti++) {
+        var tr = this.tracks[ti];
+        if (q) {
+          var mOwner = (tr.ownerName || '').toLowerCase().indexOf(q) !== -1;
+          var mProp = (tr.label || '').toLowerCase().indexOf(q) !== -1 || (tr.propType || '').toLowerCase().indexOf(q) !== -1;
+          if (!mOwner && !mProp) continue;
+        }
+        if (tr.category === 'bone' && tr.ownerIndex === boneIdx) {
+          if (!this.catFilter.bone) continue;
+          boneTracks.push(tr);
+          focusedTracks.push(tr);
+        } else if (tr.category === 'slot' && directChildSlotSet[tr.ownerIndex]) {
+          if (!this.catFilter.slot) continue;
+          if (!slotTracksByIndex[tr.ownerIndex]) slotTracksByIndex[tr.ownerIndex] = [];
+          slotTracksByIndex[tr.ownerIndex].push(tr);
+          focusedTracks.push(tr);
+        }
+      }
+
+      sortTracksByProp(boneTracks);
+
+      if (hdrTitle) {
+        hdrTitle.textContent = (this.lockedFilter ? '🔒 ' : '◎ ') + boneName + ' (' + directChildSlotIndices.length + 's)';
+      }
+
+      // Row 0: Scoped Focus Summary Row (aggregates ONLY this bone + its direct child slots)
+      this.visibleRows.push({
+        kind: 'summary',
+        animName: this.animName,
+        isFocused: true,
+        focusType: 'bone',
+        focusName: boneName,
+        focusLocked: !!this.lockedFilter,
+        childSlotCount: directChildSlotIndices.length,
+        scopedTracks: focusedTracks,
+        keyTimes: collectUniqueTimes(focusedTracks),
+        totalKeys: focusedTracks.reduce(function (acc, t) { return acc + t.keys.length; }, 0)
+      });
+
+      // Row 1: The Focused Bone Group (always shown even if it has 0 tracks so user has direct context & +Key access)
+      if (this.catFilter.bone) {
+        var boneGroupKey = 'bone:' + boneIdx + ':' + boneName;
+        var boneCollapsed = !q && !!this.collapsedGroups[boneGroupKey];
+        this.visibleRows.push({
+          kind: 'group',
+          groupKey: boneGroupKey,
+          category: 'bone',
+          ownerIndex: boneIdx,
+          ownerName: boneName,
+          isFocusRoot: true,
+          collapsed: boneCollapsed,
+          tracks: boneTracks,
+          keyTimes: collectUniqueTimes(boneTracks)
+        });
+        if (!boneCollapsed) {
+          for (var bt = 0; bt < boneTracks.length; bt++) {
+            this.visibleRows.push({
+              kind: 'track',
+              isTopLevel: false,
+              groupKey: boneGroupKey,
+              track: boneTracks[bt]
+            });
+          }
+        }
+      }
+
+      // Nested Direct Child Slots ONLY (strictly slots owned by this bone, never child bones!)
+      if (this.catFilter.slot && directChildSlotIndices.length > 0) {
+        var keyedSlotIds = [];
+        var unkeyedSlotIds = [];
+        for (var ci = 0; ci < directChildSlotIndices.length; ci++) {
+          var csIdx = directChildSlotIndices[ci];
+          var csTracks = slotTracksByIndex[csIdx] || [];
+          if (csTracks.length > 0) {
+            keyedSlotIds.push(csIdx);
+          } else {
+            var csSlot = allSlots[csIdx];
+            var csAtt = this.engine.getSlotAttachment(csSlot);
+            if (!q || csSlot.data.name.toLowerCase().indexOf(q) !== -1 ||
+                (csAtt && csAtt.name && csAtt.name.toLowerCase().indexOf(q) !== -1)) {
+              unkeyedSlotIds.push(csIdx);
+            }
+          }
+        }
+
+        // Keyed direct child slots (nested under the focused bone, expanded by default)
+        for (var ks = 0; ks < keyedSlotIds.length; ks++) {
+          var sIdx = keyedSlotIds[ks];
+          var sObj = allSlots[sIdx];
+          var sTracks = slotTracksByIndex[sIdx];
+          sortTracksByProp(sTracks);
+          var sgKey = 'slot:' + sIdx + ':' + sObj.data.name;
+          var sCollapsed = !q && !!this.collapsedGroups[sgKey];
+
+          this.visibleRows.push({
+            kind: 'group',
+            groupKey: sgKey,
+            category: 'slot',
+            ownerIndex: sIdx,
+            ownerName: sObj.data.name,
+            isChildOfFocusedBone: true,
+            collapsed: sCollapsed,
+            tracks: sTracks,
+            keyTimes: collectUniqueTimes(sTracks)
+          });
+
+          if (!sCollapsed) {
+            for (var st = 0; st < sTracks.length; st++) {
+              this.visibleRows.push({
+                kind: 'track',
+                isTopLevel: false,
+                isChildOfFocusedBone: true,
+                groupKey: sgKey,
+                track: sTracks[st]
+              });
+            }
+          }
+        }
+
+        // Unkeyed direct child slots (shown compactly directly if <= 4 or no keyed slots, else behind 1 compact toggle row)
+        if (unkeyedSlotIds.length > 0) {
+          var collapseUnkeyed = !q && keyedSlotIds.length > 0 && unkeyedSlotIds.length > 4 && !this._unkeyedChildSlotsExpanded;
+          if (keyedSlotIds.length > 0 && unkeyedSlotIds.length > 4 && !q) {
+            this.visibleRows.push({
+              kind: 'unkeyedToggle',
+              count: unkeyedSlotIds.length,
+              expanded: !!this._unkeyedChildSlotsExpanded
+            });
+          }
+          if (!collapseUnkeyed) {
+            for (var us = 0; us < unkeyedSlotIds.length; us++) {
+              var uIdx = unkeyedSlotIds[us];
+              var uSlot = allSlots[uIdx];
+              this.visibleRows.push({
+                kind: 'unkeyedSlot',
+                ownerIndex: uIdx,
+                ownerName: uSlot.data.name,
+                isChildOfFocusedBone: true
+              });
+            }
+          }
+        }
+      }
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // COMPACT SLOT FOCUS MODE (when user clicks a specific slot)
+    // -----------------------------------------------------------------------
+    if (activeSel && activeSel.type === 'slot' && this.engine && this.engine.skeleton && this.engine.skeleton.slots[activeSel.index]) {
+      var fSlotIdx = activeSel.index;
+      var fSlot = this.engine.skeleton.slots[fSlotIdx];
+      var fSlotName = fSlot.data.name;
+      var pBone = fSlot.bone && fSlot.bone.data ? { index: fSlot.bone.data.index, name: fSlot.bone.data.name } : null;
+
+      var fSlotTracks = [];
+      for (var ft = 0; ft < this.tracks.length; ft++) {
+        var ftr = this.tracks[ft];
+        if (ftr.category === 'slot' && ftr.ownerIndex === fSlotIdx) {
+          if (q && (ftr.ownerName || '').toLowerCase().indexOf(q) === -1 && (ftr.label || '').toLowerCase().indexOf(q) === -1) continue;
+          fSlotTracks.push(ftr);
+        }
+      }
+      sortTracksByProp(fSlotTracks);
+
+      if (hdrTitle) {
+        hdrTitle.textContent = (this.lockedFilter ? '🔒 ' : '◎ ') + fSlotName;
+      }
+
+      this.visibleRows.push({
+        kind: 'summary',
+        animName: this.animName,
+        isFocused: true,
+        focusType: 'slot',
+        focusName: fSlotName,
+        focusLocked: !!this.lockedFilter,
+        parentBone: pBone,
+        scopedTracks: fSlotTracks,
+        keyTimes: collectUniqueTimes(fSlotTracks),
+        totalKeys: fSlotTracks.reduce(function (acc, t) { return acc + t.keys.length; }, 0)
+      });
+
+      var fsgKey = 'slot:' + fSlotIdx + ':' + fSlotName;
+      var fsCollapsed = !q && !!this.collapsedGroups[fsgKey];
+      this.visibleRows.push({
+        kind: 'group',
+        groupKey: fsgKey,
+        category: 'slot',
+        ownerIndex: fSlotIdx,
+        ownerName: fSlotName,
+        isFocusRoot: true,
+        collapsed: fsCollapsed,
+        tracks: fSlotTracks,
+        keyTimes: collectUniqueTimes(fSlotTracks)
+      });
+      if (!fsCollapsed) {
+        for (var fti = 0; fti < fSlotTracks.length; fti++) {
+          this.visibleRows.push({
+            kind: 'track',
+            isTopLevel: false,
+            groupKey: fsgKey,
+            track: fSlotTracks[fti]
+          });
+        }
+      }
+      return;
+    }
+
+    // -----------------------------------------------------------------------
+    // FULL ALL-TRACKS MODE (no node focused, or Focus toggled OFF)
+    // -----------------------------------------------------------------------
+    if (hdrTitle) hdrTitle.textContent = 'Tracks';
+
+    var allSummaryTimes = collectUniqueTimes(this.tracks);
+    this.visibleRows.push({
+      kind: 'summary',
+      animName: this.animName,
+      isFocused: false,
+      scopedTracks: this.tracks,
+      keyTimes: allSummaryTimes,
+      totalKeys: this.tracks.reduce(function (acc, t) { return acc + t.keys.length; }, 0)
+    });
+
+    var groupMap = {};
+    var groupList = [];
+    var catOrder = { bone: 0, slot: 1, global: 2, constraint: 3, other: 4 };
+
+    for (var i = 0; i < this.tracks.length; i++) {
+      var trAll = this.tracks[i];
+
+      if (trAll.category === 'bone' && !this.catFilter.bone) continue;
+      if (trAll.category === 'slot' && !this.catFilter.slot) continue;
+      if (trAll.category !== 'bone' && trAll.category !== 'slot' && !this.catFilter.other) continue;
+
+      if (activeSel && activeSel.type === 'constraint') {
+        if (trAll.category !== 'constraint' || trAll.ownerName !== activeSel.name) continue;
+      }
+
       if (q) {
-        var matchOwner = (tr.ownerName || '').toLowerCase().indexOf(q) !== -1;
-        var matchProp = (tr.label || '').toLowerCase().indexOf(q) !== -1 || (tr.propType || '').toLowerCase().indexOf(q) !== -1;
+        var matchOwner = (trAll.ownerName || '').toLowerCase().indexOf(q) !== -1;
+        var matchProp = (trAll.label || '').toLowerCase().indexOf(q) !== -1 || (trAll.propType || '').toLowerCase().indexOf(q) !== -1;
         if (!matchOwner && !matchProp) continue;
       }
 
-      var gKey = tr.category === 'global'
-        ? ('global:' + tr.propType)
-        : (tr.category + ':' + tr.ownerIndex + ':' + tr.ownerName);
+      var gKey = trAll.category === 'global'
+        ? ('global:' + trAll.propType)
+        : (trAll.category + ':' + trAll.ownerIndex + ':' + trAll.ownerName);
 
       if (!groupMap[gKey]) {
         groupMap[gKey] = {
           groupKey: gKey,
-          category: tr.category,
-          ownerIndex: tr.ownerIndex,
-          ownerName: tr.ownerName,
+          category: trAll.category,
+          ownerIndex: trAll.ownerIndex,
+          ownerName: trAll.ownerName,
           tracks: []
         };
         groupList.push(groupMap[gKey]);
       }
-      groupMap[gKey].tracks.push(tr);
+      groupMap[gKey].tracks.push(trAll);
     }
 
     groupList.sort(function (a, b) {
@@ -716,14 +1014,8 @@
 
     for (var g = 0; g < groupList.length; g++) {
       var grp = groupList[g];
-      grp.tracks.sort(function (a, b) {
-        var pa = propOrder[a.propType] !== undefined ? propOrder[a.propType] : 50;
-        var pb = propOrder[b.propType] !== undefined ? propOrder[b.propType] : 50;
-        if (pa !== pb) return pa - pb;
-        return a.label.localeCompare(b.label);
-      });
+      sortTracksByProp(grp.tracks);
 
-      // Global tracks (Draw Order / Events) can render directly as single top-level track rows
       if (grp.category === 'global' && grp.tracks.length === 1) {
         this.visibleRows.push({
           kind: 'track',
@@ -799,32 +1091,97 @@
       var r = this.visibleRows[i];
 
       if (r.kind === 'summary') {
-        var sRow = document.createElement('div');
-        sRow.className = 'ds-row ds-row-summary';
-        sRow.innerHTML =
-          '<span class="ds-sum-dot">◆</span>' +
-          '<span class="ds-row-label">' + escapeHtml(r.animName) + '</span>' +
-          '<span class="ds-row-meta">' + r.totalKeys + ' keys</span>';
-        frag.appendChild(sRow);
+        (function (sumRow) {
+          var sRow = document.createElement('div');
+          sRow.className = 'ds-row ds-row-summary' + (sumRow.isFocused ? ' is-focused' : '');
+
+          var dot = document.createElement('span');
+          dot.className = 'ds-sum-dot';
+          dot.textContent = sumRow.isFocused ? '◎' : '◆';
+          sRow.appendChild(dot);
+
+          var lbl = document.createElement('span');
+          lbl.className = 'ds-row-label';
+          if (sumRow.isFocused) {
+            lbl.textContent = 'Focus: ' + sumRow.focusName;
+            lbl.title = sumRow.focusType === 'bone'
+              ? ('Focused on bone "' + sumRow.focusName + '" and its ' + sumRow.childSlotCount + ' direct child slot(s)')
+              : ('Focused on slot "' + sumRow.focusName + '"');
+          } else {
+            lbl.textContent = sumRow.animName;
+          }
+          sRow.appendChild(lbl);
+
+          if (sumRow.isFocused && sumRow.parentBone) {
+            var pBtn = document.createElement('button');
+            pBtn.type = 'button';
+            pBtn.className = 'ds-focus-chip';
+            pBtn.title = 'Focus parent bone "' + sumRow.parentBone.name + '" + its direct child slots';
+            pBtn.textContent = '↑ ' + sumRow.parentBone.name;
+            pBtn.addEventListener('click', function (e) {
+              e.stopPropagation();
+              var pSel = { type: 'bone', index: sumRow.parentBone.index, name: sumRow.parentBone.name };
+              if (self.callbacks.onSelectOwner) {
+                self.callbacks.onSelectOwner('bone', pSel.index, pSel.name, { source: 'dopesheet-focus' });
+              } else {
+                self.focusOnNode(pSel);
+              }
+            });
+            sRow.appendChild(pBtn);
+          }
+
+          if (sumRow.isFocused) {
+            var allBtn = document.createElement('button');
+            allBtn.type = 'button';
+            allBtn.className = 'ds-focus-clear-btn';
+            allBtn.title = 'Show all animation tracks';
+            allBtn.textContent = 'All';
+            allBtn.addEventListener('click', function (e) {
+              e.stopPropagation();
+              self.clearFocus();
+              if (self.callbacks.onClearSelection) self.callbacks.onClearSelection();
+            });
+            sRow.appendChild(allBtn);
+          } else {
+            var meta = document.createElement('span');
+            meta.className = 'ds-row-meta';
+            meta.textContent = sumRow.totalKeys + ' keys';
+            sRow.appendChild(meta);
+          }
+
+          frag.appendChild(sRow);
+        })(r);
       } else if (r.kind === 'group') {
         (function (grp) {
           var isSel = selNode && selNode.type === grp.category && selNode.index === grp.ownerIndex;
           var gRow = document.createElement('div');
-          gRow.className = 'ds-row ds-row-group' + (isSel ? ' selected-owner' : '');
+          gRow.className = 'ds-row ds-row-group' +
+            (isSel ? ' selected-owner' : '') +
+            (grp.isFocusRoot ? ' focus-root' : '') +
+            (grp.isChildOfFocusedBone ? ' child-of-focus' : '');
           gRow.setAttribute('data-owner', grp.category + ':' + grp.ownerIndex);
+
+          if (grp.isChildOfFocusedBone) {
+            var branch = document.createElement('span');
+            branch.className = 'ds-tree-branch';
+            branch.textContent = '└';
+            gRow.appendChild(branch);
+          }
 
           var chev = document.createElement('button');
           chev.type = 'button';
-          chev.className = 'ds-chev';
-          chev.textContent = grp.collapsed ? '▸' : '▾';
-          chev.addEventListener('click', function (e) {
-            e.stopPropagation();
-            if (self.collapsedGroups[grp.groupKey]) delete self.collapsedGroups[grp.groupKey];
-            else self.collapsedGroups[grp.groupKey] = true;
-            self._rebuildVisibleRows();
-            self._renderTree();
-            self.requestRedraw();
-          });
+          chev.className = 'ds-chev' + (grp.tracks.length === 0 ? ' empty' : '');
+          chev.textContent = grp.tracks.length > 0 ? (grp.collapsed ? '▸' : '▾') : '·';
+          if (grp.tracks.length > 0) {
+            chev.addEventListener('click', function (e) {
+              e.stopPropagation();
+              if (self.collapsedGroups[grp.groupKey]) delete self.collapsedGroups[grp.groupKey];
+              else self.collapsedGroups[grp.groupKey] = true;
+              self._rebuildVisibleRows();
+              self._renderTree();
+              self.requestRedraw();
+            });
+          }
           gRow.appendChild(chev);
 
           var ico = document.createElement('span');
@@ -840,23 +1197,127 @@
 
           var cnt = document.createElement('span');
           cnt.className = 'ds-row-meta';
-          cnt.textContent = grp.tracks.length + 't';
+          cnt.textContent = grp.tracks.length > 0 ? (grp.tracks.length + 't') : 'no keys';
           gRow.appendChild(cnt);
+
+          // In All view, allow 1-click focus directly on any Bone group row
+          if (!grp.isFocusRoot && !grp.isChildOfFocusedBone && grp.category === 'bone') {
+            var focBtn = document.createElement('button');
+            focBtn.type = 'button';
+            focBtn.className = 'ds-row-focus-btn';
+            focBtn.title = 'Focus Dope Sheet on "' + grp.ownerName + '" + its direct child slots';
+            focBtn.textContent = '◎';
+            focBtn.addEventListener('click', function (e) {
+              e.stopPropagation();
+              if (self.callbacks.onSelectOwner) {
+                self.callbacks.onSelectOwner('bone', grp.ownerIndex, grp.ownerName, { source: 'dopesheet-focus' });
+              } else {
+                self.focusOnNode({ type: 'bone', index: grp.ownerIndex, name: grp.ownerName });
+              }
+            });
+            gRow.appendChild(focBtn);
+          }
+
+          // Quick "+Key" button on focus root when bone/slot has 0 tracks yet
+          if (grp.isFocusRoot && grp.tracks.length === 0) {
+            var qkBtn = document.createElement('button');
+            qkBtn.type = 'button';
+            qkBtn.className = 'ds-quick-key-btn';
+            qkBtn.title = 'Insert keyframe at playhead for ' + grp.ownerName;
+            qkBtn.textContent = '+Key';
+            qkBtn.addEventListener('click', function (e) {
+              e.stopPropagation();
+              var desc = grp.category === 'bone'
+                ? self.engine.createTrackDescriptor('bone', grp.ownerIndex, 'rotate')
+                : self.engine.createTrackDescriptor('slot', grp.ownerIndex, 'attachment');
+              self._insertKeyOnTrackAtTime(desc, self.snapTime(self.engine.currentTime || 0, false));
+            });
+            gRow.appendChild(qkBtn);
+          }
 
           gRow.addEventListener('click', function () {
             if ((grp.category === 'bone' || grp.category === 'slot') && self.callbacks.onSelectOwner) {
-              self.callbacks.onSelectOwner(grp.category, grp.ownerIndex, grp.ownerName);
+              self.callbacks.onSelectOwner(grp.category, grp.ownerIndex, grp.ownerName, { source: 'dopesheet' });
             }
           });
 
           frag.appendChild(gRow);
+        })(r);
+      } else if (r.kind === 'unkeyedToggle') {
+        (function (utRow) {
+          var rowEl = document.createElement('div');
+          rowEl.className = 'ds-row ds-row-unkeyed-toggle';
+          rowEl.innerHTML =
+            '<span class="ds-tree-branch">└</span>' +
+            '<span class="ds-chev">' + (utRow.expanded ? '▾' : '▸') + '</span>' +
+            '<span class="ds-row-label muted">' + utRow.count + ' unkeyed child slot(s)</span>';
+          rowEl.addEventListener('click', function () {
+            self._unkeyedChildSlotsExpanded = !self._unkeyedChildSlotsExpanded;
+            self._rebuildVisibleRows();
+            self._renderTree();
+            self.requestRedraw();
+          });
+          frag.appendChild(rowEl);
+        })(r);
+      } else if (r.kind === 'unkeyedSlot') {
+        (function (uRow) {
+          var isSel = selNode && selNode.type === 'slot' && selNode.index === uRow.ownerIndex;
+          var sl = self.engine && self.engine.skeleton && self.engine.skeleton.slots[uRow.ownerIndex];
+          var att = sl ? self.engine.getSlotAttachment(sl) : null;
+          var rowEl = document.createElement('div');
+          rowEl.className = 'ds-row ds-row-unkeyed-slot' + (isSel ? ' selected-owner' : '');
+          rowEl.setAttribute('data-owner', 'slot:' + uRow.ownerIndex);
+
+          var branch = document.createElement('span');
+          branch.className = 'ds-tree-branch';
+          branch.textContent = '└';
+          rowEl.appendChild(branch);
+
+          var ico = document.createElement('span');
+          ico.className = 'ds-ico ds-ico-slot';
+          ico.textContent = '▣';
+          rowEl.appendChild(ico);
+
+          var lbl = document.createElement('span');
+          lbl.className = 'ds-row-label';
+          lbl.textContent = uRow.ownerName;
+          lbl.title = 'Child slot: ' + uRow.ownerName + ' (no animation keys yet)';
+          rowEl.appendChild(lbl);
+
+          var attPill = document.createElement('span');
+          attPill.className = 'ds-live-val muted';
+          attPill.textContent = att ? att.name : '—';
+          rowEl.appendChild(attPill);
+
+          var addBtn = document.createElement('button');
+          addBtn.type = 'button';
+          addBtn.className = 'ds-key-dot-btn';
+          addBtn.title = 'Key attachment for "' + uRow.ownerName + '" at playhead';
+          addBtn.textContent = '+';
+          addBtn.addEventListener('click', function (e) {
+            e.stopPropagation();
+            var desc = self.trackById['slot:' + uRow.ownerIndex + ':attachment'] ||
+              self.engine.createTrackDescriptor('slot', uRow.ownerIndex, 'attachment');
+            self._insertKeyOnTrackAtTime(desc, self.snapTime(self.engine.currentTime || 0, false));
+          });
+          rowEl.appendChild(addBtn);
+
+          rowEl.addEventListener('click', function () {
+            if (self.callbacks.onSelectOwner) {
+              self.callbacks.onSelectOwner('slot', uRow.ownerIndex, uRow.ownerName, { source: 'dopesheet' });
+            }
+          });
+          frag.appendChild(rowEl);
         })(r);
       } else if (r.kind === 'track') {
         (function (rowObj) {
           var tr = rowObj.track;
           var isSel = selNode && selNode.type === tr.category && selNode.index === tr.ownerIndex;
           var tRow = document.createElement('div');
-          tRow.className = 'ds-row ds-row-track' + (rowObj.isTopLevel ? ' top-level' : '') + (isSel ? ' selected-owner' : '');
+          tRow.className = 'ds-row ds-row-track' +
+            (rowObj.isTopLevel ? ' top-level' : '') +
+            (rowObj.isChildOfFocusedBone ? ' child-of-focus' : '') +
+            (isSel ? ' selected-owner' : '');
           tRow.setAttribute('data-track-id', tr.id);
 
           var dot = document.createElement('span');
@@ -894,7 +1355,7 @@
 
           tRow.addEventListener('click', function () {
             if ((tr.category === 'bone' || tr.category === 'slot') && self.callbacks.onSelectOwner) {
-              self.callbacks.onSelectOwner(tr.category, tr.ownerIndex, tr.ownerName);
+              self.callbacks.onSelectOwner(tr.category, tr.ownerIndex, tr.ownerName, { source: 'dopesheet' });
             }
           });
           tRow.addEventListener('contextmenu', function (e) {
@@ -965,6 +1426,11 @@
           if (tr.propType === 'attachment') {
             var att = this.engine.getSlotAttachment(slot);
             txt = att ? att.name : '—';
+          } else if (tr.propType === 'deform') {
+            var defArr = this.engine.getSlotDeformArray(slot);
+            var dAtt = (tr.timeline && tr.timeline.attachment) || tr.attachment || this.engine.getSlotAttachment(slot);
+            var dVerts = (dAtt && dAtt.worldVerticesLength) ? (dAtt.worldVerticesLength >> 1) : (defArr ? (defArr.length >> 1) : 0);
+            txt = defArr && defArr.length > 0 ? (dVerts + 'v') : 'setup';
           } else if (tr.propType === 'rgba' || tr.propType === 'color' || tr.propType === 'rgb' || tr.propType === 'alpha' || tr.propType === 'rgba2' || tr.propType === 'twocolor') {
             var sp = this.engine.getSlotActivePose(slot);
             if (sp && sp.color) {
@@ -976,7 +1442,7 @@
         } else if (tr.propType === 'event') {
           txt = tr.keys.length + ' ev';
         } else if (tr.propType === 'drawOrder') {
-          txt = tr.keys.length + ' ord';
+          txt = this.engine.hasDrawOrderOverride() ? 'edited' : (tr.keys.length + ' ord');
         }
 
         if (valEl.textContent !== txt) valEl.textContent = txt;
@@ -991,7 +1457,9 @@
           }
         }
         var hasOv = (tr.category === 'bone' && !!this.engine.boneOverrides[tr.ownerIndex]) ||
-          (tr.category === 'slot' && !!this.engine.slotOverrides[tr.ownerIndex]);
+          (tr.category === 'slot' && tr.propType === 'deform' && !!this.engine.meshOverrides[tr.ownerIndex]) ||
+          (tr.category === 'slot' && tr.propType !== 'deform' && !!this.engine.slotOverrides[tr.ownerIndex]) ||
+          (tr.propType === 'drawOrder' && this.engine.hasDrawOrderOverride());
         keyBtn.classList.toggle('keyed', onKey);
         keyBtn.classList.toggle('overridden', !onKey && hasOv);
       }
@@ -1112,11 +1580,14 @@
       var ry = RULER_H + ri * ROW_H - this.scrollY;
 
       if (row.kind === 'summary') {
-        ctx.fillStyle = 'rgba(245, 158, 11, 0.08)';
+        ctx.fillStyle = row.isFocused ? 'rgba(91, 140, 255, 0.14)' : 'rgba(245, 158, 11, 0.08)';
         ctx.fillRect(0, ry, cssW, ROW_H);
       } else if (row.kind === 'group') {
         var gSel = selNode && selNode.type === row.category && selNode.index === row.ownerIndex;
-        ctx.fillStyle = gSel ? 'rgba(91, 140, 255, 0.12)' : '#1a1e28';
+        ctx.fillStyle = gSel ? 'rgba(91, 140, 255, 0.12)' : (row.isFocusRoot ? '#1e2330' : '#1a1e28');
+        ctx.fillRect(0, ry, cssW, ROW_H);
+      } else if (row.kind === 'unkeyedSlot' || row.kind === 'unkeyedToggle') {
+        ctx.fillStyle = '#151821';
         ctx.fillRect(0, ry, cssW, ROW_H);
       } else if (row.kind === 'track') {
         var tSel = selNode && selNode.type === row.track.category && selNode.index === row.track.ownerIndex;
@@ -1679,9 +2150,9 @@
           self.selectedKeys[hit.uid] = { trackId: hit.trackId, frameIndex: hit.frameIndex };
         }
 
-        // Sync node selection with viewport/Node Tree
+        // Sync node selection with viewport/Node Tree without overriding Dope Sheet Focus mid-drag
         if ((hit.track.category === 'bone' || hit.track.category === 'slot') && self.callbacks.onSelectOwner) {
-          self.callbacks.onSelectOwner(hit.track.category, hit.track.ownerIndex, hit.track.ownerName);
+          self.callbacks.onSelectOwner(hit.track.category, hit.track.ownerIndex, hit.track.ownerName, { source: 'dopesheet' });
         }
 
         self._renderKeyInspector();
@@ -1704,9 +2175,9 @@
         return;
       }
 
-      // 4. Summary or Group diamond click / drag (moves entire column or group at that frame!)
+      // 4. Summary or Group diamond click / drag (moves focused/visible column or group at that frame!)
       if (hit.kind === 'summaryKey' || hit.kind === 'groupKey') {
-        var scopeTracks = hit.kind === 'summaryKey' ? self.tracks : hit.row.tracks;
+        var scopeTracks = hit.kind === 'summaryKey' ? (hit.row.scopedTracks || self.tracks) : hit.row.tracks;
         var colKeys = self._collectKeysAtTime(scopeTracks, hit.time);
         if (!e.ctrlKey && !e.metaKey && !e.shiftKey) {
           self.selectedKeys = {};
@@ -1886,11 +2357,12 @@
                 }
               }
             } else if (row.kind === 'summary') {
-              // Box-selecting inside summary row grabs all keys in that time band!
+              // Box-selecting inside summary row grabs all keys in that time band within scope!
               var tLo = self.xToTime(minX);
               var tHi = self.xToTime(maxX);
-              for (var ti = 0; ti < self.tracks.length; ti++) {
-                var tk = self.tracks[ti];
+              var sumScope = row.scopedTracks || self.tracks;
+              for (var ti = 0; ti < sumScope.length; ti++) {
+                var tk = sumScope[ti];
                 for (var ki = 0; ki < tk.keys.length; ki++) {
                   if (tk.keys[ki].time >= tLo - TIME_EPS && tk.keys[ki].time <= tHi + TIME_EPS) {
                     nextSel[tk.id + '@' + ki] = { trackId: tk.id, frameIndex: ki };
@@ -1970,9 +2442,10 @@
         '<div class="ds-tip-meta">f' + fNum + ' (' + hit.time.toFixed(3) + 's)' + curveStr + '</div>' +
         (valStr ? '<div class="ds-tip-val">' + escapeHtml(valStr) + '</div>' : '');
     } else if (hit.kind === 'summaryKey') {
-      var cnt = this._collectKeysAtTime(this.tracks, hit.time).length;
+      var sumTracks = (hit.row && hit.row.scopedTracks) ? hit.row.scopedTracks : this.tracks;
+      var cnt = this._collectKeysAtTime(sumTracks, hit.time).length;
       html =
-        '<div class="ds-tip-title">Summary Column</div>' +
+        '<div class="ds-tip-title">' + (hit.row && hit.row.isFocused ? ('Focus: ' + escapeHtml(hit.row.focusName)) : 'Summary Column') + '</div>' +
         '<div class="ds-tip-meta">f' + fNum + ' (' + hit.time.toFixed(3) + 's) · ' + cnt + ' key(s)</div>';
     } else if (hit.kind === 'groupKey') {
       var gCnt = this._collectKeysAtTime(hit.row.tracks, hit.time).length;
@@ -2177,6 +2650,14 @@
       if (track.propType === 'attachment') {
         var att = this.engine.getSlotAttachment(slot);
         ok = this._upsertKeyOnSpecificTrack(track, targetTime, { name: att ? att.name : null });
+        delete this.engine.slotOverrides[track.ownerIndex];
+      } else if (track.propType === 'deform') {
+        var dAtt = (track.timeline && track.timeline.attachment) || track.attachment || this.engine.getSlotAttachment(slot);
+        if (dAtt && this.engine.isMeshAttachment(dAtt)) {
+          var defArr = this.engine.getCurrentFullDeformArray(slot, dAtt);
+          ok = this._upsertKeyOnSpecificTrack(track, targetTime, { vertices: defArr });
+          delete this.engine.meshOverrides[track.ownerIndex];
+        }
       } else {
         var sp = this.engine.getSlotActivePose(slot);
         var c = (sp && sp.color) ? sp.color : { r: 1, g: 1, b: 1, a: 1 };
@@ -2184,8 +2665,14 @@
           ? { r: r4(c.r), g: r4(c.g), b: r4(c.b) }
           : (track.propType === 'alpha' ? { value: r4(c.a) } : { r: r4(c.r), g: r4(c.g), b: r4(c.b), a: r4(c.a) });
         ok = this._upsertKeyOnSpecificTrack(track, targetTime, cVal);
+        delete this.engine.slotOverrides[track.ownerIndex];
       }
-      delete this.engine.slotOverrides[track.ownerIndex];
+    } else if (track.propType === 'drawOrder') {
+      var curOrd = this.engine.getDrawOrderIndices();
+      var isId = true;
+      for (var oi = 0; oi < curOrd.length; oi++) { if (curOrd[oi] !== oi) { isId = false; break; } }
+      ok = this._upsertKeyOnSpecificTrack(track, targetTime, { drawOrder: isId ? null : curOrd });
+      this.engine.drawOrderOverride = null;
     } else if (track.propType === 'event') {
       var defEv = (this.engine.skeletonData && this.engine.skeletonData.events && this.engine.skeletonData.events[0])
         ? this.engine.skeletonData.events[0].name : 'ev_custom';
@@ -2266,6 +2753,24 @@
     if (pushUndo !== false) this._pushUndo();
     var t = this.snapTime(this.engine.currentTime || 0, false);
     var ok = this.engine.upsertSlotKeyframe(this.animName, slotIndex, propType, t, value);
+    if (ok) this.refreshFromEngine(false);
+    return ok;
+  };
+
+  SpineDopeSheet.prototype.recordAutoKeyDeform = function (slotIndex, attachment, deformArray, pushUndo, forceRecord) {
+    if ((!this.autoKey && !forceRecord) || !this.animName || !this.engine) return false;
+    if (pushUndo !== false) this._pushUndo();
+    var t = this.snapTime(this.engine.currentTime || 0, false);
+    var ok = this.engine.upsertDeformKeyframe(this.animName, slotIndex, attachment, t, deformArray);
+    if (ok) this.refreshFromEngine(false);
+    return ok;
+  };
+
+  SpineDopeSheet.prototype.recordAutoKeyDrawOrder = function (orderIndices, pushUndo, forceRecord) {
+    if ((!this.autoKey && !forceRecord) || !this.animName || !this.engine) return false;
+    if (pushUndo !== false) this._pushUndo();
+    var t = this.snapTime(this.engine.currentTime || 0, false);
+    var ok = this.engine.upsertDrawOrderKeyframe(this.animName, t, orderIndices);
     if (ok) this.refreshFromEngine(false);
     return ok;
   };
@@ -2549,6 +3054,29 @@
       bar.appendChild(makeCompactNumField('Alpha%', Math.round(clamp01(vals.value) * 100), 5, 0, function (v) {
         commitSingleEdit(function (k) { k.values.value = r4(clamp01(v / 100)); k.valueDirty = true; });
       }, 100));
+    } else if (pt === 'deform') {
+      var defInfo = document.createElement('span');
+      defInfo.className = 'ds-ki-field';
+      var defAttRef = (tr.timeline && tr.timeline.attachment) || tr.attachment;
+      var defVertCnt = (defAttRef && defAttRef.worldVerticesLength)
+        ? (defAttRef.worldVerticesLength >> 1)
+        : (vals.vertices ? (vals.vertices.length >> 1) : 0);
+      defInfo.textContent = defVertCnt + ' verts';
+      bar.appendChild(defInfo);
+      bar.appendChild(makeKiBtn('Reset Setup', function () {
+        var dAtt = (tr.timeline && tr.timeline.attachment) || tr.attachment;
+        if (!dAtt) return;
+        var baseArr = dAtt.bones ? new Array(self.engine.getMeshDeformLength(dAtt)).fill(0) : Array.from(dAtt.vertices || []);
+        commitSingleEdit(function (k) { k.values.vertices = baseArr; k.valueDirty = true; });
+      }));
+    } else if (pt === 'drawOrder') {
+      var ordInfo = document.createElement('span');
+      ordInfo.className = 'ds-ki-field';
+      ordInfo.textContent = vals.drawOrder ? 'Custom Z-Order' : 'Setup Z-Order';
+      bar.appendChild(ordInfo);
+      bar.appendChild(makeKiBtn('Setup Order', function () {
+        commitSingleEdit(function (k) { k.values.drawOrder = null; });
+      }));
     } else if (pt === 'event') {
       bar.appendChild(makeCompactTextField('Event', vals.name || '', function (txt) {
         commitSingleEdit(function (k) { k.values.name = txt.trim() || 'ev_custom'; k.values.eventData = null; });
@@ -2609,19 +3137,23 @@
       }
     }
 
-    // Spacer + Quick Action Buttons
+    // Spacer + Quick Action Buttons (SVG icon + collapsible label)
     var spacer = document.createElement('span');
     spacer.className = 'ds-ki-spacer';
     bar.appendChild(spacer);
 
-    bar.appendChild(makeKiBtn('Jump', function () { self._scrubTo(kf.time, true); }));
-    bar.appendChild(makeKiBtn('Copy', function () { self.copySelectedKeys(); }));
+    bar.appendChild(makeKiIconBtn('Jump', 'Jump playhead to keyframe', KI_ICONS.jump, function () { self._scrubTo(kf.time, true); }));
+    bar.appendChild(makeKiIconBtn('Copy', 'Copy selected keyframe (Ctrl+C)', KI_ICONS.copy, function () { self.copySelectedKeys(); }));
     if (this.clipboard) {
-      bar.appendChild(makeKiBtn('Paste', function () { self.pasteKeysAtPlayhead(); }));
+      bar.appendChild(makeKiIconBtn('Paste', 'Paste copied keys at playhead (Ctrl+V)', KI_ICONS.paste, function () { self.pasteKeysAtPlayhead(); }));
     }
-    var delBtn = makeKiBtn('Del', function () { self.deleteSelectedKeys(); });
+    var delBtn = makeKiIconBtn('Delete', 'Delete selected keyframe (Del)', KI_ICONS.del, function () { self.deleteSelectedKeys(); });
     delBtn.classList.add('btn-danger-soft');
     bar.appendChild(delBtn);
+
+    if (typeof global.__REFRESH_ICON_COLLAPSE__ === 'function') {
+      global.__REFRESH_ICON_COLLAPSE__(bar);
+    }
   };
 
   SpineDopeSheet.prototype._renderMultiKeyInspector = function (bar, entries) {
@@ -2660,13 +3192,17 @@
     spacer.className = 'ds-ki-spacer';
     bar.appendChild(spacer);
 
-    bar.appendChild(makeKiBtn('Copy', function () { self.copySelectedKeys(); }));
+    bar.appendChild(makeKiIconBtn('Copy', 'Copy selected keyframes (Ctrl+C)', KI_ICONS.copy, function () { self.copySelectedKeys(); }));
     if (this.clipboard) {
-      bar.appendChild(makeKiBtn('Paste @ Playhead', function () { self.pasteKeysAtPlayhead(); }));
+      bar.appendChild(makeKiIconBtn('Paste', 'Paste copied keys at playhead (Ctrl+V)', KI_ICONS.paste, function () { self.pasteKeysAtPlayhead(); }));
     }
-    var delBtn = makeKiBtn('Delete (' + entries.length + ')', function () { self.deleteSelectedKeys(); });
+    var delBtn = makeKiIconBtn('Delete (' + entries.length + ')', 'Delete selected keyframes (Del)', KI_ICONS.del, function () { self.deleteSelectedKeys(); });
     delBtn.classList.add('btn-danger-soft');
     bar.appendChild(delBtn);
+
+    if (typeof global.__REFRESH_ICON_COLLAPSE__ === 'function') {
+      global.__REFRESH_ICON_COLLAPSE__(bar);
+    }
   };
 
   SpineDopeSheet.prototype._shiftSelectedByFrames = function (deltaFrames) {
@@ -2769,19 +3305,33 @@
         self._insertKeyOnTrackAtTime(desc, self.snapTime(self.engine.currentTime || 0, false));
         pop.classList.add('hidden');
       }));
+      sBtns.appendChild(makeKiBtn('+ Mesh Deform', function () {
+        var sIdx = parseInt(slotSel.value, 10) || 0;
+        var slObj = skel.slots[sIdx];
+        var attObj = slObj ? self.engine.getSlotAttachment(slObj) : null;
+        if (attObj && self.engine.isMeshAttachment(attObj)) {
+          var fullDef = self.engine.getCurrentFullDeformArray(slObj, attObj);
+          self.recordAutoKeyDeform(sIdx, attObj, fullDef, true, true);
+        }
+        pop.classList.add('hidden');
+      }));
       slotRow.appendChild(sBtns);
       pop.appendChild(slotRow);
     }
 
-    // Global Event key quick-add
+    // Global Event & Draw Order quick-add
     var evRow = document.createElement('div');
     evRow.className = 'ds-pop-section';
     evRow.innerHTML = '<div class="ds-pop-lbl">Global</div>';
     var evBtns = document.createElement('div');
     evBtns.className = 'ds-pop-btns';
-    evBtns.appendChild(makeKiBtn('+ Event Key @ Playhead', function () {
+    evBtns.appendChild(makeKiBtn('+ Event Key', function () {
       var desc = self.trackById['global:event'] || self.engine.createTrackDescriptor('global', -1, 'event');
       self._insertKeyOnTrackAtTime(desc, self.snapTime(self.engine.currentTime || 0, false));
+      pop.classList.add('hidden');
+    }));
+    evBtns.appendChild(makeKiBtn('+ Draw Order Key', function () {
+      self.recordAutoKeyDrawOrder(self.engine.getDrawOrderIndices(), true, true);
       pop.classList.add('hidden');
     }));
     evRow.appendChild(evBtns);
@@ -3059,11 +3609,28 @@
     return wrap;
   }
 
+  var KI_ICONS = {
+    jump: '<svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M13 6l6 6-6 6"/></svg>',
+    copy: '<svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>',
+    paste: '<svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg>',
+    del: '<svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>'
+  };
+
   function makeKiBtn(text, onClick) {
     var b = document.createElement('button');
     b.type = 'button';
     b.className = 'btn btn-xs';
     b.textContent = text;
+    b.addEventListener('click', onClick);
+    return b;
+  }
+
+  function makeKiIconBtn(text, title, svgHtml, onClick) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn btn-xs';
+    b.title = title || text;
+    b.innerHTML = svgHtml + '<span class="btn-label">' + escapeHtml(text) + '</span>';
     b.addEventListener('click', onClick);
     return b;
   }

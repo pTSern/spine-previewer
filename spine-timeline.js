@@ -538,8 +538,10 @@
       info.propType = 'deform';
       info.entries = 1;
       info.channels = 1;
+      info.attachment = tl.attachment || null;
       info.attachmentName = (tl.attachment && tl.attachment.name) || 'mesh';
       info.label = 'Deform (' + info.attachmentName + ')';
+      info.editableValues = true;
       info.jsonSection = 'deform';
     } else if (isInst(tl, spine.SequenceTimeline)) {
       info.category = 'slot';
@@ -557,6 +559,7 @@
       info.propType = 'drawOrder';
       info.entries = 1;
       info.hasCurves = false;
+      info.editableValues = true;
       info.jsonSection = 'drawOrder';
     } else if (isInst(tl, spine.EventTimeline)) {
       info.category = 'global';
@@ -829,8 +832,11 @@
           var orderArr = tl.drawOrders && tl.drawOrders[i];
           values = { drawOrder: orderArr ? Array.from(orderArr) : null };
         } else if (info.propType === 'deform') {
-          var verts = tl.vertices && tl.vertices[i];
+          var vList = tl.vertices || tl.frameVertices;
+          var verts = vList && vList[i];
           values = { vertices: verts ? Array.from(verts) : [] };
+          v1 = 0;
+          v2 = 1;
         } else {
           // Generic fallback (constraints, sequence, etc.): preserve all raw frame floats
           var rawFloats = [];
@@ -1121,20 +1127,44 @@
         var arr = sorted[i].values && sorted[i].values.drawOrder ? sorted[i].values.drawOrder.slice() : null;
         tl.setFrame(i, sorted[i].time, arr);
       }
-    } else if (pt === 'deform' && track.timeline) {
-      var origDef = track.timeline;
-      if (isV4) {
-        tl = new spine.DeformTimeline(n, bezFrames, origDef.slotIndex, origDef.attachment);
-      } else {
-        tl = new spine.DeformTimeline(n);
-        tl.slotIndex = origDef.slotIndex;
-        tl.attachment = origDef.attachment;
+    } else if (pt === 'deform') {
+      var defSlotIdx = (track.timeline && typeof track.timeline.slotIndex === 'number') ? track.timeline.slotIndex : idx;
+      var defAtt = (track.timeline && track.timeline.attachment) || track.attachment;
+      if (defAtt) {
+        if (isV4) {
+          tl = new spine.DeformTimeline(n, bezFrames, defSlotIdx, defAtt);
+        } else {
+          tl = new spine.DeformTimeline(n);
+          tl.slotIndex = defSlotIdx;
+          tl.attachment = defAtt;
+        }
+        for (i = 0; i < n; i++) {
+          var vArr = sorted[i].values && sorted[i].values.vertices ? new Float32Array(sorted[i].values.vertices) : new Float32Array(0);
+          tl.setFrame(i, sorted[i].time, vArr);
+        }
+        // In Spine 4.x DeformTimeline, curve interpolates progress 0 -> 1
+        if (isV4 && tl.curves && n > 1) {
+          var dBezIdx = 0;
+          var dBezMeta = {};
+          for (var di = 0; di < n - 1; di++) {
+            var dk1 = sorted[di], dk2 = sorted[di + 1];
+            if (dk1.curveType === 'stepped') {
+              tl.setStepped(di);
+            } else if (dk1.curveType === 'bezier') {
+              var db = dk1.bezier || [0.25, 0.1, 0.25, 1];
+              dBezMeta[di] = db.slice();
+              var dt1 = dk1.time, dt2 = dk2.time, dSpan = dt2 - dt1;
+              tl.setBezier(dBezIdx++, di, 0, dt1, 0, dt1 + db[0] * dSpan, db[1], dt1 + db[2] * dSpan, db[3], dt2, 1);
+            } else {
+              tl.setLinear(di);
+            }
+          }
+          tl.__bezierMeta = dBezMeta;
+          if (typeof tl.shrink === 'function') tl.shrink(dBezIdx);
+        } else {
+          applyCurvesToTimeline(spine, tl, sorted, false, null);
+        }
       }
-      for (i = 0; i < n; i++) {
-        var vArr = sorted[i].values && sorted[i].values.vertices ? new Float32Array(sorted[i].values.vertices) : new Float32Array(0);
-        tl.setFrame(i, sorted[i].time, vArr);
-      }
-      applyCurvesToTimeline(spine, tl, sorted, isV4, [function () { return 0; }]);
     } else if (track.timeline) {
       // Generic clone-and-update for constraints / sequence / other timelines so re-timing & deletion work seamlessly!
       tl = this._cloneGenericTimelineWithKeys(track.timeline, track.entries, sorted, isV4);
@@ -1466,7 +1496,140 @@
   };
 
   /**
-   * Stamps current Bone/Slot overrides (or selected node's current pose) into keyframes at `time`
+   * Inserts or updates a Mesh Deform keyframe (`DeformTimeline`) at `time`.
+   */
+  Engine.prototype.upsertDeformKeyframe = function (animName, slotIndex, attachment, time, deformArray) {
+    var name = animName || this.currentAnimation;
+    if (!this.skeleton || !this.skeleton.slots[slotIndex] || !attachment || !name) return false;
+    var deformAtt = this.getMeshDeformTargetAttachment(attachment);
+    var t = Math.max(0, r4(time));
+    var extracted = this.extractAnimationTracks(name);
+
+    var targetTrack = null;
+    for (var i = 0; i < extracted.tracks.length; i++) {
+      var tr = extracted.tracks[i];
+      if (tr.propType === 'deform' && tr.ownerIndex === slotIndex &&
+          ((tr.timeline && tr.timeline.attachment === deformAtt) || tr.attachmentName === deformAtt.name)) {
+        targetTrack = tr;
+        break;
+      }
+    }
+
+    if (!targetTrack) {
+      var sData = this.skeletonData && this.skeletonData.slots && this.skeletonData.slots[slotIndex];
+      targetTrack = {
+        id: 'slot:' + slotIndex + ':deform:' + (deformAtt.name || 'mesh'),
+        timelineIndex: -1,
+        timeline: null,
+        category: 'slot',
+        ownerIndex: slotIndex,
+        ownerName: (sData && sData.name) || ('slot_' + slotIndex),
+        propType: 'deform',
+        attachment: deformAtt,
+        attachmentName: deformAtt.name || 'mesh',
+        label: 'Deform (' + (deformAtt.name || 'mesh') + ')',
+        color: TRACK_COLORS.deform,
+        hasCurves: true,
+        editableValues: true,
+        jsonSection: 'deform',
+        keys: []
+      };
+    }
+
+    var vertsCopy = deformArray ? Array.from(deformArray) : this.getCurrentFullDeformArray(this.skeleton.slots[slotIndex], attachment);
+    var keys = targetTrack.keys ? targetTrack.keys.map(function (k) {
+      return {
+        frameIndex: k.frameIndex,
+        time: k.time,
+        values: { vertices: k.values && k.values.vertices ? k.values.vertices.slice() : [] },
+        curveType: k.curveType,
+        bezier: k.bezier ? k.bezier.slice() : [0.25, 0.25, 0.75, 0.75],
+        rawCurve: k.rawCurve
+      };
+    }) : [];
+
+    var existingIdx = -1;
+    for (var j = 0; j < keys.length; j++) {
+      if (Math.abs(keys[j].time - t) <= TIME_EPS) { existingIdx = j; break; }
+    }
+    if (existingIdx >= 0) {
+      keys[existingIdx].values = { vertices: vertsCopy };
+      keys[existingIdx].valueDirty = true;
+    } else {
+      keys.push({
+        frameIndex: keys.length,
+        time: t,
+        values: { vertices: vertsCopy },
+        curveType: 'linear',
+        bezier: [0.25, 0.25, 0.75, 0.75],
+        rawCurve: null
+      });
+    }
+
+    return this.applyTrackMutations(name, [{ trackId: targetTrack.id, track: targetTrack, keys: keys }]);
+  };
+
+  /**
+   * Inserts or updates a Draw Order keyframe (`DrawOrderTimeline`) at `time`.
+   */
+  Engine.prototype.upsertDrawOrderKeyframe = function (animName, time, orderIndices) {
+    var name = animName || this.currentAnimation;
+    if (!this.skeleton || !name) return false;
+    var t = Math.max(0, r4(time));
+    var order = Array.isArray(orderIndices) ? orderIndices.slice() : this.getDrawOrderIndices();
+
+    // Check if order equals setup pose identity [0, 1, ..., N-1]
+    var isSetup = true;
+    for (var s = 0; s < order.length; s++) {
+      if (order[s] !== s) { isSetup = false; break; }
+    }
+
+    var extracted = this.extractAnimationTracks(name);
+    var targetTrack = null;
+    for (var i = 0; i < extracted.tracks.length; i++) {
+      if (extracted.tracks[i].propType === 'drawOrder') {
+        targetTrack = extracted.tracks[i];
+        break;
+      }
+    }
+    if (!targetTrack) {
+      targetTrack = this.createTrackDescriptor('global', -1, 'drawOrder');
+    }
+
+    var keys = targetTrack.keys ? targetTrack.keys.map(function (k) {
+      return {
+        frameIndex: k.frameIndex,
+        time: k.time,
+        values: { drawOrder: k.values && k.values.drawOrder ? k.values.drawOrder.slice() : null },
+        curveType: 'stepped',
+        bezier: [0, 0, 1, 1],
+        rawCurve: null
+      };
+    }) : [];
+
+    var existingIdx = -1;
+    for (var j = 0; j < keys.length; j++) {
+      if (Math.abs(keys[j].time - t) <= TIME_EPS) { existingIdx = j; break; }
+    }
+    var valObj = { drawOrder: isSetup ? null : order };
+    if (existingIdx >= 0) {
+      keys[existingIdx].values = valObj;
+    } else {
+      keys.push({
+        frameIndex: keys.length,
+        time: t,
+        values: valObj,
+        curveType: 'stepped',
+        bezier: [0, 0, 1, 1],
+        rawCurve: null
+      });
+    }
+
+    return this.applyTrackMutations(name, [{ trackId: targetTrack.id, track: targetTrack, keys: keys }]);
+  };
+
+  /**
+   * Stamps current Bone/Slot/Mesh/DrawOrder overrides (or selected node's current pose) into keyframes at `time`
    * and clears those static overrides so animation plays smoothly through the new keys.
    */
   Engine.prototype.keyOverridesOrSelectionAtTime = function (time, selectedNode) {
@@ -1477,8 +1640,10 @@
 
     var bKeys = Object.keys(this.boneOverrides || {});
     var sKeys = Object.keys(this.slotOverrides || {});
+    var mKeys = Object.keys(this.meshOverrides || {});
+    var hasOrder = Array.isArray(this.drawOrderOverride);
 
-    if (bKeys.length > 0 || sKeys.length > 0) {
+    if (bKeys.length > 0 || sKeys.length > 0 || mKeys.length > 0 || hasOrder) {
       for (var i = 0; i < bKeys.length; i++) {
         var bIdx = parseInt(bKeys[i], 10);
         var ov = this.boneOverrides[bKeys[i]];
@@ -1505,6 +1670,20 @@
           keyedCount++;
         }
         delete this.slotOverrides[sKeys[j]];
+      }
+      for (var m = 0; m < mKeys.length; m++) {
+        var mIdx = parseInt(mKeys[m], 10);
+        var mov = this.meshOverrides[mKeys[m]];
+        if (mov && mov.attachment && mov.deform) {
+          this.upsertDeformKeyframe(name, mIdx, mov.attachment, t, mov.deform);
+          keyedCount++;
+        }
+        delete this.meshOverrides[mKeys[m]];
+      }
+      if (hasOrder) {
+        this.upsertDrawOrderKeyframe(name, t, this.drawOrderOverride);
+        this.drawOrderOverride = null;
+        keyedCount++;
       }
       this._reapplyCurrentPose();
       this._notifyChanges();
@@ -1756,26 +1935,29 @@
       } else if (pt === 'drawOrder') {
         var order = v.drawOrder;
         if (order && skeletonData && skeletonData.slots) {
-          var offsets = [];
-          var slotsCount = skeletonData.slots.length;
-          // Encode non-identity order offsets cleanly
-          var cur = [];
-          for (var s = 0; s < slotsCount; s++) cur.push(s);
-          for (var targetPos = 0; targetPos < order.length; targetPos++) {
-            var slotIdx = order[targetPos];
-            var curPos = cur.indexOf(slotIdx);
-            if (curPos !== targetPos && curPos >= 0) {
-              var delta = targetPos - curPos;
-              offsets.push({
-                slot: skeletonData.slots[slotIdx].name,
-                offset: delta
-              });
-              cur.splice(curPos, 1);
-              cur.splice(targetPos, 0, slotIdx);
-            }
-          }
+          var offsets = encodeDrawOrderOffsets(order, skeletonData.slots);
           if (offsets.length > 0) o.offsets = offsets;
         }
+      } else if (pt === 'deform') {
+        var defAtt = (track.timeline && track.timeline.attachment) || track.attachment;
+        var verts = v.vertices || [];
+        var isWeighted = !!(defAtt && defAtt.bones);
+        var setupVerts = (!isWeighted && defAtt && defAtt.vertices) ? defAtt.vertices : null;
+        var deltas = [];
+        for (var vi = 0; vi < verts.length; vi++) {
+          var dv = setupVerts ? ((verts[vi] || 0) - (setupVerts[vi] || 0)) : (verts[vi] || 0);
+          deltas.push(r4(dv));
+        }
+        // Trim leading and trailing zero deltas (standard Spine compact deform JSON format)
+        var firstNz = 0;
+        while (firstNz < deltas.length && Math.abs(deltas[firstNz]) < 1e-4) firstNz++;
+        var lastNz = deltas.length - 1;
+        while (lastNz >= firstNz && Math.abs(deltas[lastNz]) < 1e-4) lastNz--;
+        if (firstNz <= lastNz) {
+          if (firstNz > 0) o.offset = firstNz;
+          o.vertices = deltas.slice(firstNz, lastNz + 1);
+        }
+        writeCurveToJsonKf(o, k, next, versionMode, [function (kf) { return kf === k ? 0 : 1; }]);
       } else {
         return null;
       }
@@ -1785,6 +1967,54 @@
 
     return out;
   }
+
+  /**
+   * Encodes an arbitrary slot permutation `order` (`order[targetPos] = setupSlotIndex`)
+   * into minimal Spine-valid `offsets` sorted in ascending setup slot index order using LIS.
+   */
+  function encodeDrawOrderOffsets(order, slotsData) {
+    var n = order.length;
+    if (n === 0) return [];
+    // Longest Increasing Subsequence over `order` gives the maximal set of unchanged slots
+    var dp = new Array(n);
+    var prev = new Array(n);
+    var bestLen = 0, bestEnd = -1;
+    for (var i = 0; i < n; i++) {
+      dp[i] = 1;
+      prev[i] = -1;
+      for (var j = 0; j < i; j++) {
+        if (order[j] < order[i] && dp[j] + 1 > dp[i]) {
+          dp[i] = dp[j] + 1;
+          prev[i] = j;
+        }
+      }
+      if (dp[i] > bestLen) {
+        bestLen = dp[i];
+        bestEnd = i;
+      }
+    }
+    var unchangedSet = {};
+    var k = bestEnd;
+    while (k >= 0) {
+      unchangedSet[order[k]] = true;
+      k = prev[k];
+    }
+    var posBySlot = {};
+    for (var p = 0; p < n; p++) posBySlot[order[p]] = p;
+
+    var offsets = [];
+    for (var sIdx = 0; sIdx < slotsData.length; sIdx++) {
+      if (unchangedSet[sIdx]) continue;
+      if (posBySlot[sIdx] === undefined) continue;
+      offsets.push({
+        slot: slotsData[sIdx].name,
+        offset: posBySlot[sIdx] - sIdx
+      });
+    }
+    return offsets;
+  }
+
+  global.SpineEncodeDrawOrderOffsets = encodeDrawOrderOffsets;
 
   /**
    * Produces a version-accurate patched JSON object for a modified animation,
@@ -1816,7 +2046,7 @@
         if (!animJson.bones[tr.ownerName]) animJson.bones[tr.ownerName] = {};
         var bProp = tr.jsonProp || tr.propType;
         animJson.bones[tr.ownerName][bProp] = arr;
-      } else if (tr.category === 'slot') {
+      } else if (tr.category === 'slot' && tr.propType !== 'deform') {
         if (!animJson.slots) animJson.slots = {};
         if (!animJson.slots[tr.ownerName]) animJson.slots[tr.ownerName] = {};
         var sProp = tr.jsonProp || (tr.propType === 'rgba' ? 'rgba' : (tr.propType === 'color' ? 'color' : tr.propType));
@@ -1839,6 +2069,32 @@
         if (bData && animJson.bones[bData.name]) {
           delete animJson.bones[bData.name][parts[2]];
           if (Object.keys(animJson.bones[bData.name]).length === 0) delete animJson.bones[bData.name];
+        }
+      } else if (parts[0] === 'slot' && parts[2] === 'deform') {
+        var dsData = this.skeletonData && this.skeletonData.slots[parseInt(parts[1], 10)];
+        var delAttName = parts.slice(3).join(':');
+        if (dsData) {
+          if (animJson.deform) {
+            var dk3 = Object.keys(animJson.deform);
+            for (var d3 = 0; d3 < dk3.length; d3++) {
+              var sm3 = animJson.deform[dk3[d3]];
+              if (sm3 && sm3[dsData.name] && delAttName) {
+                delete sm3[dsData.name][delAttName];
+                if (Object.keys(sm3[dsData.name]).length === 0) delete sm3[dsData.name];
+              }
+            }
+          }
+          if (animJson.attachments) {
+            var dk4 = Object.keys(animJson.attachments);
+            for (var d4 = 0; d4 < dk4.length; d4++) {
+              var sm4 = animJson.attachments[dk4[d4]];
+              if (sm4 && sm4[dsData.name] && delAttName && sm4[dsData.name][delAttName]) {
+                delete sm4[dsData.name][delAttName].deform;
+                if (Object.keys(sm4[dsData.name][delAttName]).length === 0) delete sm4[dsData.name][delAttName];
+                if (Object.keys(sm4[dsData.name]).length === 0) delete sm4[dsData.name];
+              }
+            }
+          }
         }
       } else if (parts[0] === 'slot' && animJson.slots) {
         var sData = this.skeletonData && this.skeletonData.slots[parseInt(parts[1], 10)];
@@ -1878,61 +2134,42 @@
 
     var syncComplexTracks = function () {
       var skelData = this.skeletonData;
-      var deformTracks = extracted.tracks.filter(function (x) { return x.propType === 'deform'; });
-      var findDeformTrack = function (skinName, slotName, attKey) {
-        var skin = skelData && typeof skelData.findSkin === 'function' ? skelData.findSkin(skinName) : null;
-        var slotData = skelData && typeof skelData.findSlot === 'function' ? skelData.findSlot(slotName) : null;
-        var resolvedAtt = (skin && slotData) ? skin.getAttachment(slotData.index, attKey) : null;
-        for (var di = 0; di < deformTracks.length; di++) {
-          var dt = deformTracks[di];
-          if (!mod.globalRetimed && !mod.editedTrackIds[dt.id]) continue;
-          if (resolvedAtt && dt.timeline && dt.timeline.attachment === resolvedAtt) return dt;
-          if (dt.ownerName === slotName && (dt.attachmentName === attKey ||
-              (resolvedAtt && dt.attachmentName === resolvedAtt.name))) {
-            return dt;
+      var findSkinNameForAttachment = function (slotIndex, attObj, attName) {
+        var skins = (skelData && skelData.skins) || [];
+        for (var si = 0; si < skins.length; si++) {
+          var sk = skins[si];
+          if (!sk || !sk.attachments || !sk.attachments[slotIndex]) continue;
+          var map = sk.attachments[slotIndex];
+          var keys = Object.keys(map);
+          for (var ki = 0; ki < keys.length; ki++) {
+            if (map[keys[ki]] === attObj || keys[ki] === attName) {
+              return { skinName: sk.name, attKey: keys[ki] };
+            }
           }
         }
-        return null;
+        return { skinName: 'default', attKey: attName || 'mesh' };
       };
 
-      // Spine 3.x: animJson.deform[skinName][slotName][attachmentName]
-      if (animJson.deform && typeof animJson.deform === 'object') {
-        var skins3 = Object.keys(animJson.deform);
-        for (var s3 = 0; s3 < skins3.length; s3++) {
-          var slotMap3 = animJson.deform[skins3[s3]];
-          if (!slotMap3) continue;
-          var slotNames3 = Object.keys(slotMap3);
-          for (var sl3 = 0; sl3 < slotNames3.length; sl3++) {
-            var attMap3 = slotMap3[slotNames3[sl3]];
-            if (!attMap3) continue;
-            var attNames3 = Object.keys(attMap3);
-            for (var an3 = 0; an3 < attNames3.length; an3++) {
-              var match3 = findDeformTrack(skins3[s3], slotNames3[sl3], attNames3[an3]);
-              if (match3) syncArrayTimesFromTrack(attMap3[attNames3[an3]], match3);
-            }
-          }
-        }
-      }
-
-      // Spine 4.x: animJson.attachments[skinName][slotName][attachmentName].deform
-      if (animJson.attachments && typeof animJson.attachments === 'object') {
-        var skins4 = Object.keys(animJson.attachments);
-        for (var s4 = 0; s4 < skins4.length; s4++) {
-          var slotMap4 = animJson.attachments[skins4[s4]];
-          if (!slotMap4) continue;
-          var slotNames4 = Object.keys(slotMap4);
-          for (var sl4 = 0; sl4 < slotNames4.length; sl4++) {
-            var attMap4 = slotMap4[slotNames4[sl4]];
-            if (!attMap4) continue;
-            var attNames4 = Object.keys(attMap4);
-            for (var an4 = 0; an4 < attNames4.length; an4++) {
-              var propObj4 = attMap4[attNames4[an4]];
-              var match4 = findDeformTrack(skins4[s4], slotNames4[sl4], attNames4[an4]);
-              if (match4 && propObj4 && Array.isArray(propObj4.deform)) {
-                syncArrayTimesFromTrack(propObj4.deform, match4);
-              }
-            }
-          }
+      // Serialize all edited or globally retimed Deform timelines cleanly for BOTH Spine 3.x and 4.x!
+      var deformTracks = extracted.tracks.filter(function (x) { return x.propType === 'deform'; });
+      for (var di = 0; di < deformTracks.length; di++) {
+        var dt = deformTracks[di];
+        if (!mod.globalRetimed && !mod.editedTrackIds[dt.id]) continue;
+        var defArr = serializeTrackToJsonArray(dt, versionMode, skelData);
+        if (!defArr) continue;
+        var attRef = (dt.timeline && dt.timeline.attachment) || dt.attachment;
+        var loc = findSkinNameForAttachment(dt.ownerIndex, attRef, dt.attachmentName);
+        if (versionMode === 'v4') {
+          if (!animJson.attachments) animJson.attachments = {};
+          if (!animJson.attachments[loc.skinName]) animJson.attachments[loc.skinName] = {};
+          if (!animJson.attachments[loc.skinName][dt.ownerName]) animJson.attachments[loc.skinName][dt.ownerName] = {};
+          if (!animJson.attachments[loc.skinName][dt.ownerName][loc.attKey]) animJson.attachments[loc.skinName][dt.ownerName][loc.attKey] = {};
+          animJson.attachments[loc.skinName][dt.ownerName][loc.attKey].deform = defArr;
+        } else {
+          if (!animJson.deform) animJson.deform = {};
+          if (!animJson.deform[loc.skinName]) animJson.deform[loc.skinName] = {};
+          if (!animJson.deform[loc.skinName][dt.ownerName]) animJson.deform[loc.skinName][dt.ownerName] = {};
+          animJson.deform[loc.skinName][dt.ownerName][loc.attKey] = defArr;
         }
       }
 
@@ -1981,7 +2218,55 @@
       });
     }
     return out;
-  };
+  }
+
+  /**
+   * Encodes an arbitrary slot permutation `order` (`order[targetPos] = setupSlotIndex`)
+   * into minimal Spine-valid `offsets` sorted in ascending setup slot index order using LIS.
+   */
+  function encodeDrawOrderOffsets(order, slotsData) {
+    var n = order.length;
+    if (n === 0) return [];
+    // Longest Increasing Subsequence over `order` gives the maximal set of unchanged slots
+    var dp = new Array(n);
+    var prev = new Array(n);
+    var bestLen = 0, bestEnd = -1;
+    for (var i = 0; i < n; i++) {
+      dp[i] = 1;
+      prev[i] = -1;
+      for (var j = 0; j < i; j++) {
+        if (order[j] < order[i] && dp[j] + 1 > dp[i]) {
+          dp[i] = dp[j] + 1;
+          prev[i] = j;
+        }
+      }
+      if (dp[i] > bestLen) {
+        bestLen = dp[i];
+        bestEnd = i;
+      }
+    }
+    var unchangedSet = {};
+    var k = bestEnd;
+    while (k >= 0) {
+      unchangedSet[order[k]] = true;
+      k = prev[k];
+    }
+    var posBySlot = {};
+    for (var p = 0; p < n; p++) posBySlot[order[p]] = p;
+
+    var offsets = [];
+    for (var sIdx = 0; sIdx < slotsData.length; sIdx++) {
+      if (unchangedSet[sIdx]) continue;
+      if (posBySlot[sIdx] === undefined) continue;
+      offsets.push({
+        slot: slotsData[sIdx].name,
+        offset: posBySlot[sIdx] - sIdx
+      });
+    }
+    return offsets;
+  }
+
+  global.SpineEncodeDrawOrderOffsets = encodeDrawOrderOffsets;;
 
   global.SpineTimelineConstants = {
     FPS: FPS,

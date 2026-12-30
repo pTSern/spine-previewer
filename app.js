@@ -22,7 +22,7 @@
     atlasViewer: null,
     exporter: null,
     viewMode: 'animation', // 'animation' | 'atlas' | 'bake'
-    transformTool: 'select', // 'select' | 'translate' | 'rotate' | 'scale' | 'shear'
+    transformTool: 'select', // 'select' | 'translate' | 'rotate' | 'scale' | 'shear' | 'mesh'
     treeVisible: true,
     stagedEntries: [],
     bundles: [],
@@ -40,6 +40,8 @@
     isLeftDown: false,
     leftMoved: false,
     gizmoDragging: false,
+    meshDragging: false,
+    meshMarqueeActive: false,
     pendingGizmoPart: null,
     downPointerX: 0,
     downPointerY: 0,
@@ -89,7 +91,7 @@
       state.inspector = new InspectorClass(state.engine, {
         onSelectNode: function (sel, opts) {
           updateGizmoTargetLabel();
-          if (state.dopeSheet) state.dopeSheet.onNodeSelected(sel);
+          if (state.dopeSheet) state.dopeSheet.onNodeSelected(sel, opts);
           if (sel && opts && opts.openProperties) {
             switchTab('properties');
           }
@@ -119,6 +121,45 @@
           if (state.dopeSheet) {
             state.dopeSheet.recordAutoKeySlot(slotIndex, propType, value, pushUndo);
           }
+        },
+        onAutoKeyDeform: function (slotIndex, attachment, deformArray, pushUndo) {
+          if (state.dopeSheet) {
+            state.dopeSheet.recordAutoKeyDeform(slotIndex, attachment, deformArray, pushUndo);
+          }
+        },
+        onAutoKeyDrawOrder: function (orderIndices, pushUndo) {
+          if (state.dopeSheet) {
+            state.dopeSheet.recordAutoKeyDrawOrder(orderIndices, pushUndo);
+          }
+        },
+        onKeyDeformNow: function (slotIndex) {
+          if (state.dopeSheet && state.engine && state.engine.skeleton && state.engine.skeleton.slots[slotIndex]) {
+            var sl = state.engine.skeleton.slots[slotIndex];
+            var att = state.engine.getSlotAttachment(sl);
+            if (att && state.engine.isMeshAttachment(att)) {
+              var fullDef = state.engine.getCurrentFullDeformArray(sl, att);
+              delete state.engine.meshOverrides[slotIndex];
+              state.dopeSheet.recordAutoKeyDeform(slotIndex, att, fullDef, true, true);
+              if (state.inspector) {
+                state.inspector.renderTree();
+                state.inspector.renderProperties();
+              }
+            }
+          }
+        },
+        onPushUndo: function (entry) {
+          if (!entry) return;
+          state.undoStack.push(entry);
+          if (state.undoStack.length > 50) state.undoStack.shift();
+        },
+        onRequestTransformTool: function (tool) {
+          setTransformTool(tool);
+        },
+        onMeshSelectionChange: function () {
+          updateGizmoTargetLabel();
+        },
+        getTransformTool: function () {
+          return state.transformTool;
         }
       });
     }
@@ -136,9 +177,18 @@
         onPausePlayback: function () {
           updatePlayIcon(false);
         },
-        onSelectOwner: function (category, ownerIndex, ownerName) {
+        onSelectOwner: function (category, ownerIndex, ownerName, opts) {
           if (state.inspector && (category === 'bone' || category === 'slot')) {
-            state.inspector.selectNode({ type: category, index: ownerIndex, name: ownerName }, { openProperties: false, scrollIntoView: true });
+            var merged = Object.assign({ openProperties: false, scrollIntoView: true, source: 'dopesheet' }, opts || {});
+            state.inspector.selectNode({ type: category, index: ownerIndex, name: ownerName }, merged);
+          }
+        },
+        onClearSelection: function () {
+          if (state.inspector) {
+            state.inspector.selectNode(null, { openProperties: false, scrollIntoView: false, source: 'dopesheet-clear' });
+          } else if (state.engine) {
+            state.engine.setSelectedNode(null);
+            updateGizmoTargetLabel();
           }
         },
         onOverridesCleared: function () {
@@ -174,6 +224,7 @@
 
     bindTopbarEvents();
     bindTreeDockResizer();
+    bindResponsiveIconBars();
     bindDropAndFileEvents();
     bindCanvasInteraction();
     bindTransportEvents();
@@ -299,17 +350,27 @@
   }
 
   function setTransformTool(tool) {
-    if (tool !== 'select' && tool !== 'translate' && tool !== 'rotate' && tool !== 'scale' && tool !== 'shear') return;
+    if (tool !== 'select' && tool !== 'translate' && tool !== 'rotate' && tool !== 'scale' && tool !== 'shear' && tool !== 'mesh') return;
     state.transformTool = tool;
     if (state.engine) {
       state.engine.setTransformTool(tool);
-      // If user switches directly to a transform tool with no node highlighted yet, select root bone so gizmo appears immediately
-      if (tool !== 'select' && !state.engine.selectedNode && state.engine.skeleton && state.engine.skeleton.bones.length > 0) {
+      if (tool === 'mesh') {
+        // Auto-resolve an editable mesh slot when entering Mesh tool
+        var meshTarget = state.engine.getActiveMeshTarget();
+        if (!meshTarget && state.engine.skeleton) {
+          var firstMesh = state.engine.findFirstVisibleMeshSlot();
+          if (firstMesh && state.inspector) {
+            state.inspector.selectNode(firstMesh, { openProperties: true, scrollIntoView: true, source: 'tool' });
+          }
+        } else if (meshTarget && state.engine.selectedNode && state.engine.selectedNode.type === 'bone' && state.inspector) {
+          state.inspector.selectNode({ type: 'slot', index: meshTarget.slotIndex, name: meshTarget.slot.data.name }, { openProperties: true, scrollIntoView: true, source: 'tool' });
+        }
+      } else if (tool !== 'select' && !state.engine.selectedNode && state.engine.skeleton && state.engine.skeleton.bones.length > 0) {
         var idx = state.inspector && state.inspector.selected && state.inspector.selected.type === 'bone'
           ? state.inspector.selected.index : 0;
         var bone = state.engine.skeleton.bones[idx] || state.engine.skeleton.bones[0];
         if (state.inspector && bone) {
-          state.inspector.selectNode({ type: 'bone', index: bone.data.index, name: bone.data.name }, { openProperties: true, scrollIntoView: false });
+          state.inspector.selectNode({ type: 'bone', index: bone.data.index, name: bone.data.name }, { openProperties: true, scrollIntoView: false, source: 'tool' });
         }
       }
     }
@@ -320,13 +381,30 @@
     }
     updateGizmoTargetLabel();
     updateCanvasCursor(null);
+    if (state.inspector) {
+      state.inspector.refreshMeshToolState();
+    }
   }
 
   function updateGizmoTargetLabel() {
     var lbl = $('gizmoTargetLabel');
     if (!lbl || !state.engine) return;
-    var target = state.engine.getActiveTransformBone();
     var autoTag = (state.dopeSheet && state.dopeSheet.autoKey) ? ' ●KEY' : '';
+    if (state.transformTool === 'mesh') {
+      var mTarget = state.engine.getActiveMeshTarget();
+      if (mTarget) {
+        var selCnt = state.engine.getSelectedMeshVertexIndices(mTarget.slotIndex).length;
+        lbl.textContent = 'MESH: ' + mTarget.slot.data.name + ' (' + (selCnt ? (selCnt + '/') : '') + mTarget.vertexCount + 'v)' + autoTag;
+        lbl.classList.remove('muted');
+        lbl.classList.add('has-target');
+      } else {
+        lbl.textContent = 'Pick a mesh slot' + autoTag;
+        lbl.classList.add('muted');
+        lbl.classList.remove('has-target');
+      }
+      return;
+    }
+    var target = state.engine.getActiveTransformBone();
     if (target && target.bone && target.bone.data) {
       lbl.textContent = 'BONE: ' + target.bone.data.name + autoTag;
       lbl.classList.remove('muted');
@@ -354,18 +432,34 @@
     var canvas = $('glCanvas');
     if (!canvas) return;
     canvas.classList.toggle('dragging', state.isPanning);
-    canvas.classList.toggle('tool-editing', state.gizmoDragging);
-    canvas.classList.toggle('tool-hover', !state.isPanning && !state.gizmoDragging && !!hoverPart);
-    canvas.classList.toggle('tool-rotate', !state.isPanning && !state.gizmoDragging && !hoverPart && state.transformTool === 'rotate');
+    canvas.classList.toggle('tool-editing', state.gizmoDragging || state.meshDragging);
+    canvas.classList.toggle('tool-hover', !state.isPanning && !state.gizmoDragging && !state.meshDragging && !!hoverPart);
+    canvas.classList.toggle('tool-rotate', !state.isPanning && !state.gizmoDragging && !state.meshDragging && !hoverPart && (state.transformTool === 'rotate' || state.transformTool === 'mesh'));
   }
 
   function undoLastTransform() {
     if (!state.undoStack.length || !state.engine) return false;
     var entry = state.undoStack.pop();
-    if (entry.prevOverride) {
-      state.engine.boneOverrides[entry.boneIndex] = Object.assign({}, entry.prevOverride);
+    if (entry.type === 'mesh') {
+      if (entry.prevOverride) {
+        state.engine.meshOverrides[entry.slotIndex] = Object.assign({}, entry.prevOverride, {
+          deform: entry.prevOverride.deform ? entry.prevOverride.deform.slice() : []
+        });
+      } else {
+        delete state.engine.meshOverrides[entry.slotIndex];
+      }
+    } else if (entry.type === 'drawOrder') {
+      if (Array.isArray(entry.prevOverride)) {
+        state.engine.drawOrderOverride = entry.prevOverride.slice();
+      } else {
+        state.engine.drawOrderOverride = null;
+      }
     } else {
-      delete state.engine.boneOverrides[entry.boneIndex];
+      if (entry.prevOverride) {
+        state.engine.boneOverrides[entry.boneIndex] = Object.assign({}, entry.prevOverride);
+      } else {
+        delete state.engine.boneOverrides[entry.boneIndex];
+      }
     }
     state.engine._reapplyCurrentPose();
     state.engine._notifyChanges();
@@ -425,7 +519,108 @@
       if (state.viewMode === 'bake' && state.atlasViewer && state.atlasViewer.bakeLayout === 'sheet') {
         state.atlasViewer._renderSheetViewport();
       }
+      refreshAllIconCollapseBars();
     });
+  }
+
+  /**
+   * Automatic Overflow-Aware Responsive Icon-Only Mode:
+   * Whenever any toolbar container ([data-icon-collapse]) becomes too narrow to hold
+   * its button labels on a single clean row, collapses `.btn-label` so only crisp SVG
+   * icons (+ badges/tooltips) remain visible. Restores full labels automatically when
+   * space grows back (with hysteresis to prevent flicker).
+   */
+  var _iconCollapseBars = [];
+
+  function checkIconCollapseBar(bar) {
+    if (!bar || !bar.isConnected) return;
+    var availW = bar.clientWidth;
+    if (availW <= 0) return;
+
+    // For floating HUD toolbar (width fits content up to max-width), compare against parent width
+    var isFloatingHud = bar.classList.contains('transform-toolbar');
+    var parentMaxW = isFloatingHud && bar.parentElement
+      ? Math.max(120, bar.parentElement.clientWidth - 28)
+      : availW;
+
+    var isOverflowing = function () {
+      if (isFloatingHud) {
+        return bar.scrollWidth > parentMaxW || bar.scrollWidth > bar.clientWidth + 2;
+      }
+      // Check horizontal overflow OR individual child button text clipping
+      if (bar.scrollWidth > bar.clientWidth + 2) return true;
+      var btns = bar.querySelectorAll('button:not(.hidden)');
+      for (var i = 0; i < btns.length; i++) {
+        var b = btns[i];
+        if (b.clientWidth > 0 && b.scrollWidth > b.clientWidth + 2) return true;
+      }
+      return false;
+    };
+
+    var wasCompact = bar.classList.contains('icon-only');
+    // Test whether full-text mode fits cleanly (only re-expand once container exceeds hysteresis threshold or fresh content)
+    var needThreshold = bar._iconExpandThreshold || 0;
+    var currentW = isFloatingHud ? parentMaxW : availW;
+
+    if (!wasCompact) {
+      if (isOverflowing()) {
+        bar._iconExpandThreshold = currentW + 14;
+        bar.classList.add('icon-only');
+      }
+    } else if (currentW >= needThreshold) {
+      bar.classList.remove('icon-only');
+      if (isOverflowing()) {
+        bar._iconExpandThreshold = currentW + 14;
+        bar.classList.add('icon-only');
+      } else {
+        bar._iconExpandThreshold = 0;
+      }
+    }
+  }
+
+  function refreshAllIconCollapseBars() {
+    for (var i = 0; i < _iconCollapseBars.length; i++) {
+      checkIconCollapseBar(_iconCollapseBars[i]);
+    }
+  }
+
+  function bindResponsiveIconBars() {
+    var nodes = document.querySelectorAll('[data-icon-collapse]');
+    _iconCollapseBars = Array.prototype.slice.call(nodes);
+
+    if (typeof ResizeObserver === 'function') {
+      var ro = new ResizeObserver(function (entries) {
+        for (var i = 0; i < entries.length; i++) {
+          var target = entries[i].target;
+          if (target.hasAttribute('data-icon-collapse')) {
+            checkIconCollapseBar(target);
+          } else {
+            // Parent container resized (e.g. viewportContainer for transformToolbar)
+            var childBar = target.querySelector('[data-icon-collapse="transform"]');
+            if (childBar) checkIconCollapseBar(childBar);
+          }
+        }
+      });
+      for (var j = 0; j < _iconCollapseBars.length; j++) {
+        ro.observe(_iconCollapseBars[j]);
+      }
+      var vp = $('viewportContainer');
+      if (vp) ro.observe(vp);
+    }
+
+    global.__REFRESH_ICON_COLLAPSE__ = function (bar) {
+      if (bar) {
+        bar._iconExpandThreshold = 0;
+        checkIconCollapseBar(bar);
+      } else {
+        for (var k = 0; k < _iconCollapseBars.length; k++) {
+          _iconCollapseBars[k]._iconExpandThreshold = 0;
+          checkIconCollapseBar(_iconCollapseBars[k]);
+        }
+      }
+    };
+
+    requestAnimationFrame(refreshAllIconCollapseBars);
   }
 
   function switchTab(tabName) {
@@ -446,18 +641,30 @@
   function bindDropAndFileEvents() {
     var overlay = $('globalDropOverlay');
 
+    var isFileDrag = function (e) {
+      var dt = e.dataTransfer;
+      if (!dt || !dt.types) return false;
+      for (var t = 0; t < dt.types.length; t++) {
+        if (dt.types[t] === 'Files') return true;
+      }
+      return false;
+    };
+
     window.addEventListener('dragenter', function (e) {
+      if (!isFileDrag(e)) return;
       e.preventDefault();
       state.dragDepth++;
       overlay.classList.remove('hidden');
     });
 
     window.addEventListener('dragover', function (e) {
+      if (!isFileDrag(e)) return;
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
     });
 
     window.addEventListener('dragleave', function (e) {
+      if (!isFileDrag(e)) return;
       e.preventDefault();
       state.dragDepth = Math.max(0, state.dragDepth - 1);
       if (state.dragDepth === 0) {
@@ -466,6 +673,7 @@
     });
 
     window.addEventListener('drop', function (e) {
+      if (!isFileDrag(e)) return;
       e.preventDefault();
       state.dragDepth = 0;
       overlay.classList.add('hidden');
@@ -691,6 +899,9 @@
 
       // Highlight active item in workspace tab if open
       highlightWorkspaceActive(bundle.id);
+      if (typeof global.__REFRESH_ICON_COLLAPSE__ === 'function') {
+        requestAnimationFrame(function () { global.__REFRESH_ICON_COLLAPSE__(); });
+      }
     }).catch(function (err) {
       console.error('[SpinePreview] loadBundle error:', err);
       var hint = '';
@@ -777,18 +988,35 @@
         return;
       }
 
-      // Left Mouse Button (button === 0) -> Pick or Live Transform Edit
+      // Left Mouse Button (button === 0) -> Pick, Live Transform Edit, or Mesh Vertex Edit
       if (e.button === 0) {
         state.isLeftDown = true;
         state.leftMoved = false;
         state.gizmoDragging = false;
+        state.meshDragging = false;
+        state.meshMarqueeActive = false;
         state.pendingGizmoPart = null;
         state.downPointerX = e.clientX;
         state.downPointerY = e.clientY;
         state.lastPointerX = e.clientX;
         state.lastPointerY = e.clientY;
 
-        if (state.transformTool !== 'select' && state.engine) {
+        if (state.transformTool === 'mesh' && state.engine) {
+          var hitVert = state.engine.hitTestMeshVertex(e.clientX, e.clientY);
+          if (hitVert >= 0) {
+            if (state.engine.playing) {
+              state.engine.setPlaying(false);
+              updatePlayIcon(false);
+            }
+            var mDrag = state.engine.beginMeshVertexDrag(e.clientX, e.clientY, hitVert, e.shiftKey || e.ctrlKey || e.metaKey);
+            if (mDrag) {
+              state.meshDragging = true;
+              updateGizmoTargetLabel();
+              updateCanvasCursor('vertex');
+              if (state.inspector) state.inspector.refreshMeshSelectionUI();
+            }
+          }
+        } else if (state.transformTool !== 'select' && state.engine) {
           var hitPart = state.engine.hitTestGizmo(e.clientX, e.clientY);
           if (hitPart) {
             // Directly grabbed a gizmo handle (X / Y / XY / Ring) -> start live transform immediately!
@@ -819,10 +1047,26 @@
         return;
       }
 
-      // Left-Mouse Transform Drag
+      // Left-Mouse Transform / Mesh Drag
       if (state.isLeftDown) {
         var movedDist = Math.hypot(e.clientX - state.downPointerX, e.clientY - state.downPointerY);
         if (movedDist > 4) state.leftMoved = true;
+
+        if (state.transformTool === 'mesh' && state.engine) {
+          if (state.meshDragging) {
+            var mReadout = state.engine.updateMeshVertexDrag(e.clientX, e.clientY, e.shiftKey);
+            setGizmoReadout(mReadout);
+          } else if (state.leftMoved && !state.meshMarqueeActive && state.engine.getActiveMeshTarget()) {
+            state.engine.beginMeshMarquee(state.downPointerX, state.downPointerY, e.shiftKey || e.ctrlKey || e.metaKey);
+            state.meshMarqueeActive = true;
+          }
+          if (state.meshMarqueeActive) {
+            state.engine.updateMeshMarquee(e.clientX, e.clientY);
+            updateGizmoTargetLabel();
+            if (state.inspector) state.inspector.refreshMeshSelectionUI();
+          }
+          return;
+        }
 
         // If user dragged > 4px in a transform tool (even outside handle), begin free-mode transform on active bone!
         if (!state.gizmoDragging && state.leftMoved && state.transformTool !== 'select' && state.engine) {
@@ -830,7 +1074,7 @@
           if (!state.engine.getActiveTransformBone()) {
             var autoHit = state.engine.pickNodeAt(state.downPointerX, state.downPointerY);
             if (autoHit && state.inspector) {
-              state.inspector.selectNode(autoHit, { openProperties: true, scrollIntoView: true });
+              state.inspector.selectNode(autoHit, { openProperties: true, scrollIntoView: true, source: 'viewport' });
             }
           }
           if (state.engine.getActiveTransformBone()) {
@@ -853,13 +1097,18 @@
         return;
       }
 
-      // Hover highlight on Transform Gizmo handles
-      if (e.target === canvas && state.activeBundle && state.engine && state.transformTool !== 'select') {
+      // Hover highlight on Mesh vertices OR Transform Gizmo handles
+      if (e.target === canvas && state.activeBundle && state.engine && state.transformTool === 'mesh') {
+        var hVert = state.engine.hitTestMeshVertex(e.clientX, e.clientY);
+        state.engine.hoveredMeshVertex = hVert;
+        updateCanvasCursor(hVert >= 0 ? 'vertex' : null);
+      } else if (e.target === canvas && state.activeBundle && state.engine && state.transformTool !== 'select') {
         var hover = state.engine.hitTestGizmo(e.clientX, e.clientY);
         state.engine.hoveredGizmoPart = hover;
         updateCanvasCursor(hover);
-      } else if (state.engine && state.engine.hoveredGizmoPart) {
+      } else if (state.engine && (state.engine.hoveredGizmoPart || state.engine.hoveredMeshVertex >= 0)) {
         state.engine.hoveredGizmoPart = null;
+        state.engine.hoveredMeshVertex = -1;
         updateCanvasCursor(null);
       }
     });
@@ -872,8 +1121,55 @@
       }
 
       if (state.isLeftDown && e.button === 0) {
-        var wasClick = !state.leftMoved && !state.gizmoDragging && e.target === canvas;
+        var wasClick = !state.leftMoved && !state.gizmoDragging && !state.meshDragging && !state.meshMarqueeActive && e.target === canvas;
         state.isLeftDown = false;
+
+        if (state.meshDragging && state.engine) {
+          var finMesh = state.engine.endMeshVertexDrag();
+          state.meshDragging = false;
+          setGizmoReadout('');
+          updateCanvasCursor(null);
+          if (finMesh && finMesh.changed) {
+            if (state.dopeSheet && state.dopeSheet.autoKey && state.engine.currentAnimation) {
+              var nextDef = finMesh.lastDeform ? finMesh.lastDeform.slice() : null;
+              if (finMesh.prevOverride) {
+                state.engine.meshOverrides[finMesh.slotIndex] = Object.assign({}, finMesh.prevOverride, { deform: finMesh.prevOverride.deform.slice() });
+              } else {
+                delete state.engine.meshOverrides[finMesh.slotIndex];
+              }
+              if (nextDef) {
+                state.dopeSheet.recordAutoKeyDeform(finMesh.slotIndex, finMesh.attachment, nextDef, true);
+              }
+              if (state.inspector) {
+                state.inspector.renderTree();
+                state.inspector.refreshMeshSelectionUI();
+              }
+            } else {
+              state.undoStack.push({
+                type: 'mesh',
+                slotIndex: finMesh.slotIndex,
+                prevOverride: finMesh.prevOverride
+              });
+              if (state.undoStack.length > 50) state.undoStack.shift();
+              if (state.inspector) {
+                state.inspector.refreshLiveValues();
+                state.inspector.refreshMeshSelectionUI();
+              }
+            }
+          } else if (state.inspector) {
+            state.inspector.refreshMeshSelectionUI();
+          }
+          updateGizmoTargetLabel();
+          return;
+        }
+
+        if (state.meshMarqueeActive && state.engine) {
+          state.engine.endMeshMarquee();
+          state.meshMarqueeActive = false;
+          updateGizmoTargetLabel();
+          if (state.inspector) state.inspector.refreshMeshSelectionUI();
+          return;
+        }
 
         if (state.gizmoDragging && state.engine) {
           var finished = state.engine.endGizmoDrag();
@@ -901,6 +1197,7 @@
               }
             } else {
               state.undoStack.push({
+                type: 'bone',
                 boneIndex: finished.boneIndex,
                 prevOverride: finished.prevOverride
               });
@@ -913,10 +1210,16 @@
         } else if (wasClick && state.engine && state.inspector) {
           var hit = state.engine.pickNodeAt(e.clientX, e.clientY);
           if (hit) {
-            state.inspector.selectNode(hit, { openProperties: true, scrollIntoView: true });
+            state.inspector.selectNode(hit, { openProperties: true, scrollIntoView: true, source: 'viewport' });
           } else {
-            state.engine.setSelectedNode(null);
-            updateGizmoTargetLabel();
+            if (state.transformTool === 'mesh' && state.engine.meshSelection.slotIndex >= 0 &&
+                Object.keys(state.engine.meshSelection.vertices).length > 0) {
+              state.engine.setMeshSelection(state.engine.meshSelection.slotIndex, []);
+              updateGizmoTargetLabel();
+              state.inspector.refreshMeshSelectionUI();
+            } else {
+              state.inspector.selectNode(null, { openProperties: false, scrollIntoView: false, source: 'viewport' });
+            }
           }
         }
       }
@@ -1361,7 +1664,9 @@
           lb.classList.add('hidden');
           return;
         }
-        if (state.engine) {
+        if (state.inspector) {
+          state.inspector.selectNode(null, { openProperties: false, scrollIntoView: false, source: 'keyboard' });
+        } else if (state.engine) {
           state.engine.setSelectedNode(null);
           updateGizmoTargetLabel();
         }
@@ -1396,6 +1701,7 @@
         if (e.key === 'e' || e.key === 'E') { setTransformTool('rotate'); return; }
         if (e.key === 's' || e.key === 'S') { setTransformTool('scale'); return; }
         if (e.key === 'h' || e.key === 'H') { setTransformTool('shear'); return; }
+        if (e.key === 'v' || e.key === 'V') { setTransformTool('mesh'); return; }
       }
 
       if (e.code === 'Space') {
