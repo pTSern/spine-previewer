@@ -1,0 +1,675 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spine Preview — Universal 3.x &amp; 4.x Viewer</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btnToggleTree" class="btn btn-icon active" title="Toggle Node Tree / Hierarchy (T)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M4 6h16M4 12h10M4 18h14" stroke-linecap="round" />
+          </svg>
+        </button>
+        <div class="brand">
+          <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="5" r="2.2" />
+            <circle cx="6.5" cy="12" r="2" />
+            <circle cx="17.5" cy="12" r="2" />
+            <circle cx="12" cy="19" r="2.2" />
+            <path d="M12 7.2v9.6M10.4 6.5 7.9 10.3M13.6 6.5l2.5 3.8M8 13.5l2.6 3.9M16 13.5l-2.6 3.9" />
+          </svg>
+          <span class="brand-name">Spine Preview</span>
+        </div>
+        <div class="divider-v"></div>
+        <div id="activeSkeletonTitle" class="active-title muted">No skeleton loaded</div>
+        <div id="versionBadge" class="version-badge hidden" title="Detected Spine version &amp; active WebGL runtime"></div>
+      </div>
+
+      <!-- Center Workspace Mode Switcher -->
+      <div class="topbar-center">
+        <div class="mode-switcher" role="tablist" aria-label="Workspace view">
+          <button id="btnModeAnimation" class="mode-btn active" data-mode="animation" title="Spine Animator Viewport (1)">
+            Animation
+          </button>
+          <button id="btnModeAtlas" class="mode-btn" data-mode="atlas" title="Preview Atlas Image &amp; Regions (2)">
+            Atlas
+          </button>
+          <button id="btnModeBake" class="mode-btn mode-btn-bake" data-mode="bake" title="Bake &amp; Inspect Every Spine Part (3)">
+            <span>Baked Parts</span>
+            <span id="bakeModeBadge" class="mode-badge hidden"></span>
+            <span id="bakeModeProgress" class="mode-progress"></span>
+          </button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <label class="runtime-picker" title="Auto-detect version from JSON/.skel or override runtime">
+          <span>Runtime</span>
+          <select id="runtimeOverride">
+            <option value="auto">Auto</option>
+            <option value="3.5">3.5</option>
+            <option value="3.6">3.6</option>
+            <option value="3.7">3.7</option>
+            <option value="3.8">3.8</option>
+            <option value="4.0">4.0</option>
+            <option value="4.1">4.1</option>
+            <option value="4.2">4.2</option>
+            <option value="4.3">4.3</option>
+          </select>
+        </label>
+
+        <button id="btnOpenFiles" class="btn btn-secondary" title="Select .json/.skel, .atlas, and texture files">
+          Open Files
+        </button>
+        <button id="btnOpenFolder" class="btn btn-secondary" title="Open a folder containing Spine assets">
+          Open Folder
+        </button>
+        <button id="btnExportZip" class="btn btn-primary btn-export" title="Export modified Spine assets &amp; changes as .zip (Ctrl+S)" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>Export</span>
+          <span id="exportChangeBadge" class="export-badge hidden">0</span>
+        </button>
+        <button id="btnScreenshot" class="btn btn-icon" title="Save PNG screenshot" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z" />
+            <circle cx="12" cy="13" r="4" />
+          </svg>
+        </button>
+        <button id="btnResetAll" class="btn btn-icon" title="Clear loaded skeleton" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M18 6 6 18M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Hidden File Inputs -->
+    <input id="fileInput" type="file" multiple accept=".json,.skel,.atlas,.txt,.png,.webp,.jpg,.jpeg" hidden />
+    <input id="folderInput" type="file" webkitdirectory directory multiple hidden />
+
+    <!-- Main 3-Column Cocos / Spine Editor Workspace -->
+    <main class="workspace">
+      <!-- Left Dock: Node Tree / Hierarchy -->
+      <aside id="nodeTreeDock" class="tree-dock">
+        <div class="tree-dock-header">
+          <div class="tree-dock-title-row">
+            <span class="tree-dock-title">Node Tree</span>
+            <span id="treeStats" class="tree-stats">0 bones · 0 slots</span>
+          </div>
+          <div class="tree-mode-tabs">
+            <button id="treeModeHierarchy" class="tree-mode-btn active" type="button">Hierarchy</button>
+            <button id="treeModeDrawOrder" class="tree-mode-btn" type="button">Draw Order</button>
+          </div>
+        </div>
+
+        <div class="tree-toolbar">
+          <input id="treeSearch" class="search-input" type="text" placeholder="Filter bones, slots, parts..." />
+          <div class="tree-toolbar-actions">
+            <button id="treeToggleSlots" class="btn btn-xs active" type="button" title="Show slots inside bone hierarchy">Slots</button>
+            <button id="btnTreeExpandAll" class="btn btn-xs" type="button" title="Expand all bones">Expand</button>
+            <button id="btnTreeCollapseAll" class="btn btn-xs" type="button" title="Collapse all bones">Collapse</button>
+            <button id="btnTreeResetVis" class="btn btn-xs btn-warn hidden" type="button" title="Show all hidden/soloed slots">Reset Vis</button>
+            <button id="btnResetAllOverrides" class="btn btn-xs btn-warn hidden" type="button" title="Reset all bone &amp; slot overrides">Reset Pose</button>
+          </div>
+        </div>
+
+        <div id="nodeTreeBody" class="tree-body">
+          <div class="empty-hint">Load a skeleton to browse hierarchy</div>
+        </div>
+      </aside>
+
+      <!-- Drag Resizer for Left Dock -->
+      <div id="treeResizer" class="dock-resizer" title="Drag to resize Node Tree"></div>
+
+      <!-- Center Column: Animation Viewport / Atlas Preview / Baked Parts -->
+      <section class="viewport-column">
+        <!-- VIEW 1: Animation Viewport + Timeline -->
+        <div id="viewAnimation" class="center-view active">
+          <div id="viewportContainer" class="viewport-container">
+            <canvas id="glCanvas" class="gl-canvas"></canvas>
+
+            <!-- Empty State Drop Zone -->
+            <div id="emptyDropZone" class="empty-drop-zone">
+              <div class="drop-card">
+                <div class="drop-icon">
+                  <svg viewBox="0 0 48 48" fill="none" stroke="currentColor" stroke-width="2.2">
+                    <path d="M24 32V12M24 12l-7 7M24 12l7 7" stroke-linecap="round" stroke-linejoin="round" />
+                    <path d="M8 29v7a4 4 0 0 0 4 4h24a4 4 0 0 0 4-4v-7" stroke-linecap="round" />
+                  </svg>
+                </div>
+                <h2>Drop Spine Animation Files or Folder</h2>
+                <p class="drop-sub">
+                  Drag <code>.json</code> or <code>.skel</code> + <code>.atlas</code> / <code>.atlas.txt</code> + <code>.png</code> textures here.<br />
+                  Auto-detects Spine version, inspects Bone/Slot node trees, and bakes Atlas parts.
+                </p>
+                <div class="supported-pills">
+                  <span class="pill v3">3.5</span>
+                  <span class="pill v3">3.6</span>
+                  <span class="pill v3">3.7</span>
+                  <span class="pill v3">3.8</span>
+                  <span class="pill v4">4.0</span>
+                  <span class="pill v4">4.1</span>
+                  <span class="pill v4">4.2</span>
+                  <span class="pill v4">4.3</span>
+                </div>
+                <div class="drop-actions">
+                  <button id="btnEmptyFiles" class="btn btn-primary">Choose Files</button>
+                  <button id="btnEmptyFolder" class="btn btn-secondary">Choose Folder</button>
+                  <button id="btnEmptyWorkspace" class="btn btn-secondary hidden">Browse Workspace</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Staging / Missing Files Notice -->
+            <div id="stagingBanner" class="staging-banner hidden">
+              <div id="stagingText" class="staging-text"></div>
+              <button id="btnClearStaging" class="btn btn-xs">Clear</button>
+            </div>
+
+            <!-- Error Banner -->
+            <div id="errorBanner" class="error-banner hidden">
+              <div id="errorText" class="error-text"></div>
+              <button id="btnDismissError" class="btn btn-xs">Dismiss</button>
+            </div>
+
+            <!-- Multi-skeleton Switcher HUD -->
+            <div id="bundleHud" class="hud hud-top-left hidden">
+              <button id="btnPrevBundle" class="hud-btn" title="Previous skeleton">‹</button>
+              <select id="bundleSelect" class="hud-select"></select>
+              <button id="btnNextBundle" class="hud-btn" title="Next skeleton">›</button>
+            </div>
+
+            <!-- Cocos-Style Transform Mode Toolbar (Left-Mouse Edit / Middle-Mouse Camera Grip) -->
+            <div id="transformToolbar" class="hud hud-top-center transform-toolbar hidden" role="toolbar" aria-label="Transform tools">
+              <button class="tool-btn active" data-tool="select" title="Select Bone/Slot (Q) · Middle-Mouse to Grip/Pan">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M5 3l14 9-6.5 1.8L9 20.5 5 3z" stroke-linejoin="round" />
+                </svg>
+                <span>Select</span>
+              </button>
+              <button class="tool-btn" data-tool="translate" title="Position / Move Tool (W) · Left-Drag bone X/Y · Shift snaps 5px">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M12 2v20M2 12h20M12 2l-3 3M12 2l3 3M12 22l-3-3M12 22l3-3M2 12l3-3M2 12l3 3M22 12l-3-3M22 12l-3 3" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>Position</span>
+              </button>
+              <button class="tool-btn" data-tool="rotate" title="Rotation Tool (E) · Left-Drag ring to rotate · Shift snaps 15°">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M21 12a9 9 0 1 1-2.64-6.36" stroke-linecap="round" />
+                  <path d="M21 3v6h-6" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span>Rotate</span>
+              </button>
+              <button class="tool-btn" data-tool="scale" title="Scale Tool (S) · Left-Drag X/Y or center uniform · Shift snaps 0.1">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M4 20V6m0 14h14M10 14l8-8" stroke-linecap="round" />
+                  <rect x="2" y="3" width="4" height="4" rx="0.8" fill="currentColor" stroke="none" />
+                  <rect x="17" y="18" width="4" height="4" rx="0.8" fill="currentColor" stroke="none" />
+                  <rect x="16" y="4" width="4" height="4" rx="0.8" fill="currentColor" stroke="none" />
+                </svg>
+                <span>Scale</span>
+              </button>
+              <button class="tool-btn" data-tool="shear" title="Shear Tool (H) · Left-Drag X/Y handles to skew · Shift snaps 5°">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <polygon points="8,5 20,5 16,19 4,19" stroke-linejoin="round" />
+                  <path d="M6 12h12" stroke-dasharray="2 2" />
+                </svg>
+                <span>Shear</span>
+              </button>
+              <div class="divider-v"></div>
+              <span id="gizmoTargetLabel" class="gizmo-target-label muted">Pick a bone</span>
+              <span id="gizmoDragReadout" class="gizmo-drag-readout hidden"></span>
+            </div>
+
+            <!-- Live Spine Event Toast -->
+            <div id="eventToast" class="event-toast hidden"></div>
+
+            <!-- Background Presets HUD -->
+            <div class="hud hud-bottom-left">
+              <button class="swatch swatch-checker active" data-bg="checker" title="Checkerboard background"></button>
+              <button class="swatch" data-bg="#23262e" style="background:#23262e" title="Studio Dark"></button>
+              <button class="swatch" data-bg="#4c4c4c" style="background:#4c4c4c" title="Neutral Gray"></button>
+              <button class="swatch" data-bg="#000000" style="background:#000000" title="Pure Black"></button>
+              <button class="swatch" data-bg="#00b140" style="background:#00b140" title="Chroma Green"></button>
+              <label class="swatch swatch-custom" title="Custom background color">
+                <input id="bgColorPicker" type="color" value="#2b2b2b" />
+              </label>
+            </div>
+
+            <!-- Camera HUD -->
+            <div class="hud hud-bottom-right">
+              <span class="hud-hint" title="Hold Middle Mouse button to grip &amp; pan camera">MMB Grip</span>
+              <span id="zoomReadout" class="hud-text">100%</span>
+              <span id="panReadout" class="hud-text muted">(0, 0)</span>
+              <button id="btnResetCamera" class="hud-btn" title="Reset camera &amp; fit (R)">Fit</button>
+            </div>
+          </div>
+
+          <!-- Transport / Timeline Bar -->
+          <div class="transport-bar">
+            <div class="transport-controls">
+              <button id="btnStepBack" class="t-btn" title="Previous frame (←)" disabled>
+                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6 8.5 6V6z"/></svg>
+              </button>
+              <button id="btnPlayPause" class="t-btn t-btn-play" title="Play / Pause (Space)" disabled>
+                <svg id="iconPause" viewBox="0 0 24 24" fill="currentColor"><path d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>
+                <svg id="iconPlay" class="hidden" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+              </button>
+              <button id="btnStepFwd" class="t-btn" title="Next frame (→)" disabled>
+                <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+              </button>
+              <button id="btnLoopToggle" class="t-btn active" title="Toggle loop">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M17 2l4 4-4 4" /><path d="M3 11V9a4 4 0 0 1 4-4h14" />
+                  <path d="M7 22l-4-4 4-4" /><path d="M21 13v2a4 4 0 0 1-4 4H3" />
+                </svg>
+              </button>
+            </div>
+
+            <div class="timeline-wrap">
+              <input id="timelineSlider" type="range" min="0" max="1" step="0.001" value="0" disabled />
+            </div>
+
+            <div id="timeReadout" class="time-readout">0.00s / 0.00s</div>
+
+            <div class="speed-pills" title="Playback speed">
+              <button class="speed-pill" data-speed="0.25">0.25×</button>
+              <button class="speed-pill" data-speed="0.5">0.5×</button>
+              <button class="speed-pill active" data-speed="1">1×</button>
+              <button class="speed-pill" data-speed="2">2×</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- VIEW 2: Atlas Texture Preview & Region Inspector -->
+        <div id="viewAtlas" class="center-view">
+          <div class="sub-toolbar">
+            <div class="sub-toolbar-group">
+              <div id="atlasPageTabs" class="atlas-page-tabs"></div>
+              <span id="atlasPageInfo" class="sub-toolbar-meta">No atlas loaded</span>
+            </div>
+            <div class="sub-toolbar-group">
+              <label class="inline-check"><input id="chkAtlasBoxes" type="checkbox" checked /><span>Boxes</span></label>
+              <label class="inline-check"><input id="chkAtlasLabels" type="checkbox" checked /><span>Labels</span></label>
+              <label class="inline-check"><input id="chkAtlasUnused" type="checkbox" checked /><span>Unused</span></label>
+              <div class="divider-v"></div>
+              <button class="swatch swatch-checker atlas-bg-btn active" data-atlas-bg="checker" title="Checkerboard"></button>
+              <button class="swatch atlas-bg-btn" data-atlas-bg="#181a20" style="background:#181a20" title="Dark"></button>
+              <button class="swatch atlas-bg-btn" data-atlas-bg="#e5e7eb" style="background:#e5e7eb" title="Light"></button>
+              <button class="swatch atlas-bg-btn" data-atlas-bg="#00b140" style="background:#00b140" title="Green"></button>
+              <div class="divider-v"></div>
+              <span id="atlasZoomReadout" class="hud-text">100%</span>
+              <button id="btnAtlasFit" class="btn btn-xs" type="button">Fit</button>
+              <button id="btnAtlas100" class="btn btn-xs" type="button">100%</button>
+              <button id="btnAtlasGoBake" class="btn btn-xs btn-primary" type="button">Bake All Parts →</button>
+            </div>
+          </div>
+
+          <div id="atlasCanvasWrap" class="atlas-canvas-wrap">
+            <canvas id="atlasCanvas" class="atlas-canvas"></canvas>
+            <div id="atlasHoverTooltip" class="atlas-tooltip hidden"></div>
+
+            <!-- Floating Selected Region Detail Card -->
+            <div id="atlasRegionDetail" class="region-detail-card hidden">
+              <div class="region-detail-head">
+                <span id="atlasRegionTitle" class="region-detail-title">region</span>
+                <button id="btnCloseRegionDetail" class="btn btn-xs" type="button">✕</button>
+              </div>
+              <div class="region-preview-box">
+                <canvas id="atlasRegionPreviewCanvas" width="180" height="140"></canvas>
+              </div>
+              <div id="atlasRegionMeta" class="region-meta-list"></div>
+              <div class="region-usage-block">
+                <div class="rel-title">Used By Slots</div>
+                <div id="atlasRegionUsages" class="rel-chips"></div>
+              </div>
+              <button id="btnDownloadSelectedRegion" class="btn btn-primary btn-xs btn-full" type="button">
+                Download Upright PNG
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- VIEW 3: Baked Parts Gallery & Contact Sheet -->
+        <div id="viewBake" class="center-view">
+          <div class="sub-toolbar bake-toolbar-top">
+            <div class="sub-toolbar-group">
+              <label class="inline-select">
+                <span>Source</span>
+                <select id="bakeSourceSelect">
+                  <option value="atlas">All Atlas Regions</option>
+                  <option value="slots">Skeleton Slots (Active Skin)</option>
+                </select>
+              </label>
+              <label class="inline-select">
+                <span>Bounds</span>
+                <select id="bakeBoundsSelect">
+                  <option value="trimmed">Trimmed (Tight)</option>
+                  <option value="original">Original (Untrimmed)</option>
+                </select>
+              </label>
+              <label class="inline-check" title="Automatically pre-bake thumbnails in background after loading a skeleton">
+                <input id="chkAutoPreBake" type="checkbox" checked /><span>Auto Pre-Bake</span>
+              </label>
+              <label class="inline-check" title="Un-premultiply alpha channels when atlas uses PMA">
+                <input id="chkBakeUnPma" type="checkbox" /><span>Un-PMA</span>
+              </label>
+              <label id="wrapBakeMeshCutout" class="inline-check hidden" title="Clip mesh attachments to their exact UV triangles">
+                <input id="chkBakeMeshCutout" type="checkbox" checked /><span>Mesh Cutout</span>
+              </label>
+              <label id="wrapBakeSlotTint" class="inline-check hidden" title="Apply slot RGBA color tint">
+                <input id="chkBakeSlotTint" type="checkbox" /><span>Slot Tint</span>
+              </label>
+            </div>
+
+            <div class="sub-toolbar-group">
+              <div class="segmented-mini">
+                <button id="btnBakeLayoutGrid" class="seg-mini-btn active" type="button">Parts Grid</button>
+                <button id="btnBakeLayoutSheet" class="seg-mini-btn" type="button">Contact Sheet</button>
+              </div>
+              <button id="btnBakeNow" class="btn btn-xs btn-primary" type="button">Bake Parts</button>
+              <button id="btnDownloadBakedSheet" class="btn btn-xs" type="button" disabled>Sheet PNG</button>
+              <button id="btnDownloadAllPartsZip" class="btn btn-xs" type="button" disabled>All Parts (.zip)</button>
+            </div>
+          </div>
+
+          <div class="sub-toolbar bake-toolbar-filter">
+            <div class="sub-toolbar-group">
+              <input id="bakeSearchInput" class="search-input bake-search" type="text" placeholder="Filter baked parts..." />
+              <select id="bakeFilterSelect" class="mini-select">
+                <option value="all">All Parts</option>
+                <option value="used">Used Only</option>
+                <option value="unused">Unused Only</option>
+                <option value="rotated">Rotated Only</option>
+              </select>
+              <select id="bakeSortSelect" class="mini-select">
+                <option value="order">Sort: Default Order</option>
+                <option value="name">Sort: Name A–Z</option>
+                <option value="size">Sort: Largest First</option>
+              </select>
+              <label class="inline-slider" title="Card size">
+                <span>Size</span>
+                <input id="bakeTileSlider" type="range" min="100" max="240" step="8" value="148" />
+              </label>
+            </div>
+            <span id="bakeStats" class="sub-toolbar-meta">No parts baked</span>
+          </div>
+
+          <!-- Live Non-Blocking Progress Bar (Pre-Bake / Contact Sheet / ZIP Export) -->
+          <div id="bakeProgressWrap" class="bake-progress-wrap hidden">
+            <div class="bake-progress-track">
+              <div id="bakeProgressFill" class="bake-progress-fill"></div>
+            </div>
+            <span id="bakeProgressText" class="bake-progress-text">Pre-baking...</span>
+            <button id="btnCancelBakeJob" class="btn btn-xs" type="button">Cancel</button>
+          </div>
+
+          <!-- Grid Mode -->
+          <div id="bakedGridWrap" class="baked-grid-wrap">
+            <div id="bakedPartsGrid" class="baked-parts-grid">
+              <div class="empty-hint">Load a skeleton and click Bake Parts to inspect every sprite part</div>
+            </div>
+          </div>
+
+          <!-- Contact Sheet Mode -->
+          <div id="bakedSheetWrap" class="baked-sheet-wrap hidden">
+            <canvas id="bakedSheetViewport" class="atlas-canvas"></canvas>
+            <div class="hud hud-bottom-right">
+              <span id="sheetZoomReadout" class="hud-text">100%</span>
+              <button id="btnSheetFit" class="hud-btn" type="button">Fit</button>
+              <button id="btnSheet100" class="hud-btn" type="button">100%</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Sidebar -->
+      <aside class="sidebar">
+        <div class="sidebar-tabs">
+          <button class="tab-btn active" data-tab="controls">Controls</button>
+          <button id="tabBtnProperties" class="tab-btn" data-tab="properties">Properties</button>
+          <button class="tab-btn" data-tab="inspector">Info</button>
+          <button id="tabBtnWorkspace" class="tab-btn hidden" data-tab="workspace">Workspace</button>
+        </div>
+
+        <!-- TAB: Controls -->
+        <div id="tab-controls" class="tab-panel active">
+          <!-- Animations -->
+          <div class="panel-section">
+            <div class="section-header">
+              <span>Animations</span>
+              <span id="animCount" class="count-badge">0</span>
+            </div>
+            <input id="animSearch" class="search-input" type="text" placeholder="Filter animations..." />
+            <div id="animList" class="item-list">
+              <div class="empty-hint">Load a skeleton to list animations</div>
+            </div>
+          </div>
+
+          <!-- Skins -->
+          <div class="panel-section">
+            <div class="section-header">
+              <span>Skins</span>
+              <span id="skinModeHint" class="mini-hint"></span>
+              <span id="skinCount" class="count-badge">0</span>
+            </div>
+            <div id="skinList" class="skin-chips">
+              <div class="empty-hint">No skins</div>
+            </div>
+          </div>
+
+          <!-- Transform & Playback -->
+          <div class="panel-section">
+            <div class="section-header"><span>View &amp; Playback</span></div>
+
+            <div class="prop-row">
+              <label for="inputViewScale">Scale</label>
+              <input id="sliderViewScale" type="range" min="0.1" max="5" step="0.05" value="1" />
+              <input id="inputViewScale" class="num-input" type="number" step="0.1" min="0.05" max="20" value="1" />
+            </div>
+
+            <div class="prop-row">
+              <label for="inputTimeScale">Speed</label>
+              <input id="sliderTimeScale" type="range" min="0" max="3" step="0.05" value="1" />
+              <input id="inputTimeScale" class="num-input" type="number" step="0.1" min="0" max="10" value="1" />
+            </div>
+
+            <div class="prop-row">
+              <label for="inputDefaultMix">Mix (s)</label>
+              <input id="sliderDefaultMix" type="range" min="0" max="1" step="0.05" value="0.15" />
+              <input id="inputDefaultMix" class="num-input" type="number" step="0.05" min="0" max="2" value="0.15" />
+            </div>
+
+            <div class="toggle-grid">
+              <label class="toggle-item"><input id="chkFlipX" type="checkbox" /><span>Flip X</span></label>
+              <label class="toggle-item"><input id="chkFlipY" type="checkbox" /><span>Flip Y</span></label>
+              <label class="toggle-item"><input id="chkPma" type="checkbox" /><span>Premultiplied α</span></label>
+              <label class="toggle-item"><input id="chkGrid" type="checkbox" checked /><span>Origin Grid</span></label>
+            </div>
+          </div>
+
+          <!-- Debug Overlays -->
+          <div class="panel-section">
+            <div class="section-header"><span>Debug Overlays</span></div>
+            <div class="toggle-grid">
+              <label class="toggle-item"><input id="chkBones" type="checkbox" /><span>Bones (B)</span></label>
+              <label class="toggle-item"><input id="chkMesh" type="checkbox" /><span>Mesh (M)</span></label>
+              <label class="toggle-item"><input id="chkBounds" type="checkbox" /><span>Bounds / Slots</span></label>
+              <label class="toggle-item"><input id="chkPaths" type="checkbox" /><span>Paths</span></label>
+              <label class="toggle-item"><input id="chkClipping" type="checkbox" /><span>Clipping</span></label>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB: Properties (Selected Bone / Slot / Constraint Live Inspector) -->
+        <div id="tab-properties" class="tab-panel">
+          <div id="nodePropertiesBody" class="node-properties-body">
+            <div class="empty-hint">Select a bone, slot, or constraint in the Node Tree or click the canvas to inspect properties</div>
+          </div>
+        </div>
+
+        <!-- TAB: Info -->
+        <div id="tab-inspector" class="tab-panel">
+          <div class="panel-section">
+            <div class="section-header"><span>Skeleton Info</span></div>
+            <div id="metaGrid" class="meta-grid">
+              <div class="empty-hint">No skeleton loaded</div>
+            </div>
+          </div>
+
+          <div class="panel-section">
+            <div class="section-header"><span>Loaded Assets &amp; Pages</span></div>
+            <div id="assetFilesList" class="asset-files">
+              <div class="empty-hint">None</div>
+            </div>
+          </div>
+
+          <div class="panel-section">
+            <div class="section-header">
+              <span>Spine Events Log</span>
+              <button id="btnClearEvents" class="btn btn-xs">Clear</button>
+            </div>
+            <div id="eventsLog" class="events-log">
+              <div class="empty-hint">Events triggered during playback appear here</div>
+            </div>
+          </div>
+
+          <div class="panel-section">
+            <div class="section-header"><span>Shortcuts</span></div>
+            <div class="shortcuts-list">
+              <div><kbd>Space</kbd> Play / Pause</div>
+              <div><kbd>←</kbd> <kbd>→</kbd> Step 1 frame (30fps)</div>
+              <div><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> Animation / Atlas / Baked Parts</div>
+              <div><kbd>T</kbd> Toggle Node Tree dock</div>
+              <div><kbd>F</kbd> Focus camera on selected node</div>
+              <div><kbd>R</kbd> Reset camera / Fit</div>
+              <div><kbd>B</kbd> Toggle Bones · <kbd>M</kbd> Toggle Mesh</div>
+              <div><kbd>Q</kbd> Select · <kbd>W</kbd> Position · <kbd>E</kbd> Rotate · <kbd>S</kbd> Scale · <kbd>H</kbd> Shear</div>
+              <div><kbd>LMB Drag</kbd> Edit Transform · <kbd>Shift</kbd> Snap · <kbd>MMB Drag</kbd> Camera Grip</div>
+              <div><kbd>Ctrl+Z</kbd> Undo Transform · <kbd>Ctrl+S</kbd> Export .zip</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB: Workspace (only visible when served via server.js) -->
+        <div id="tab-workspace" class="tab-panel">
+          <div class="panel-section workspace-panel-section">
+            <div class="section-header">
+              <span>Project Spine Assets</span>
+              <button id="btnRefreshWorkspace" class="btn btn-xs">Refresh</button>
+            </div>
+            <input id="wsSearch" class="search-input" type="text" placeholder="Search workspace skeletons..." />
+            <div id="wsList" class="item-list ws-list">
+              <div class="empty-hint">Loading workspace skeletons...</div>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Export Changes (.zip) Modal -->
+    <div id="exportModal" class="part-lightbox hidden">
+      <div class="export-modal-card">
+        <div class="part-lightbox-head">
+          <div class="export-modal-title-wrap">
+            <span class="part-lightbox-title">Export Changes (.zip)</span>
+            <span id="exportModalSubtitle" class="export-modal-sub"></span>
+          </div>
+          <button id="btnCloseExportModal" class="btn btn-xs" type="button">✕</button>
+        </div>
+
+        <div class="export-modal-body">
+          <div id="exportBinaryNotice" class="export-binary-notice hidden">
+            Binary <code>.skel</code> cannot be patched in-place — the original <code>.skel</code> plus structured <code>changes.json</code> diff will be exported.
+          </div>
+
+          <div class="export-section">
+            <div class="export-section-title">Pending Modifications</div>
+            <div id="exportChangesList" class="export-changes-list"></div>
+          </div>
+
+          <div id="exportPatchModeGroup" class="export-section">
+            <div class="export-section-title">How to Apply Changes to Skeleton JSON</div>
+            <div class="export-radio-group">
+              <label class="export-radio">
+                <input type="radio" name="exportPatchMode" value="overrides" checked />
+                <div>
+                  <div class="export-opt-title">Apply Overrides to Setup Pose <span class="muted">(Recommended)</span></div>
+                  <div class="export-opt-desc">Surgically patches only your modified bones &amp; slots into Setup Pose; keeps all animations, skins, meshes, and constraints intact.</div>
+                </div>
+              </label>
+              <label class="export-radio">
+                <input type="radio" name="exportPatchMode" value="bakePose" />
+                <div>
+                  <div class="export-opt-title">Bake Current Live Pose to Setup Pose</div>
+                  <div class="export-opt-desc">Writes the full live pose at the current animation frame (plus your overrides) into Setup Pose for every bone &amp; slot.</div>
+                </div>
+              </label>
+            </div>
+          </div>
+
+          <div class="export-section">
+            <div class="export-section-title">Include in ZIP Archive</div>
+            <div class="export-checks-grid">
+              <label class="toggle-item"><input id="chkExportSkeleton" type="checkbox" checked /><span>Modified Skeleton (.json/.skel)</span></label>
+              <label class="toggle-item"><input id="chkExportAtlas" type="checkbox" checked /><span>Atlas &amp; Texture Pages</span></label>
+              <label class="toggle-item"><input id="chkExportManifest" type="checkbox" checked /><span>Changes Diff (changes.json)</span></label>
+              <label class="toggle-item"><input id="chkExportApplyHidden" type="checkbox" /><span>Clear Hidden Slots in JSON</span></label>
+              <label class="toggle-item"><input id="chkExportPreview" type="checkbox" checked /><span>Viewport Snapshot (preview.png)</span></label>
+              <label class="toggle-item"><input id="chkExportBakedParts" type="checkbox" /><span>All Baked Parts (parts/*.png)</span></label>
+            </div>
+          </div>
+        </div>
+
+        <div class="export-modal-footer">
+          <span id="exportProgressText" class="export-progress-text"></span>
+          <div class="export-footer-btns">
+            <button id="btnCancelExportModal" class="btn btn-secondary" type="button">Cancel</button>
+            <button id="btnConfirmExportZip" class="btn btn-primary" type="button">Download .zip</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Single Baked Part Lightbox Modal -->
+    <div id="partLightbox" class="part-lightbox hidden">
+      <div class="part-lightbox-card">
+        <div class="part-lightbox-head">
+          <span id="partLightboxTitle" class="part-lightbox-title">Part</span>
+          <div class="part-lightbox-actions">
+            <button id="btnLightboxDownload" class="btn btn-xs btn-primary" type="button">Download PNG</button>
+            <button id="btnClosePartLightbox" class="btn btn-xs" type="button">✕</button>
+          </div>
+        </div>
+        <div class="part-lightbox-body">
+          <canvas id="partLightboxCanvas" width="460" height="360"></canvas>
+        </div>
+        <div id="partLightboxMeta" class="part-lightbox-meta"></div>
+      </div>
+    </div>
+
+    <!-- Full-Window Drag Overlay -->
+    <div id="globalDropOverlay" class="global-drop-overlay hidden">
+      <div class="global-drop-box">
+        <div class="global-drop-title">Release to Load Spine Files</div>
+        <div class="global-drop-sub">Supports 3.5 – 4.3 · JSON / SKEL · Multi-page Atlas · Entire Folders</div>
+      </div>
+    </div>
+  </div>
+
+  <script src="./file-loader.js"></script>
+  <script src="./spine-engine.js"></script>
+  <script src="./node-inspector.js"></script>
+  <script src="./exporter.js"></script>
+  <script src="./atlas-viewer.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

@@ -1,0 +1,275 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency local HTTP server for tools/spine-preview.
+ * Serves the web app AND exposes read-only /api/workspace-spines so users
+ * can 1-click preview project Spine assets in addition to drag & drop.
+ *
+ * Usage:
+ *   node tools/spine-preview/server.js [--port 4177] [--no-open]
+ */
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const { exec } = require('child_process');
+
+const TOOL_DIR = __dirname;
+const WORKSPACE_ROOT = path.resolve(TOOL_DIR, '..', '..');
+
+const args = process.argv.slice(2);
+const noOpen = args.includes('--no-open');
+let requestedPort = parseInt(process.env.PORT || '4177', 10) || 4177;
+const portFlagIdx = args.indexOf('--port');
+if (portFlagIdx >= 0 && args[portFlagIdx + 1]) {
+  requestedPort = parseInt(args[portFlagIdx + 1], 10) || requestedPort;
+}
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.atlas': 'text/plain; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.skel': 'application/octet-stream',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon'
+};
+
+const IMAGE_EXTS = new Set(['.png', '.webp', '.jpg', '.jpeg']);
+const SCAN_ROOTS = ['assets', 'temp'];
+
+function getExt(name) {
+  const lower = name.toLowerCase();
+  if (lower.endsWith('.atlas.txt')) return '.atlas.txt';
+  return path.extname(lower);
+}
+
+function getStem(name) {
+  const lower = name.toLowerCase();
+  if (lower.endsWith('.atlas.txt')) return name.slice(0, -10);
+  const ext = path.extname(name);
+  return ext ? name.slice(0, -ext.length) : name;
+}
+
+function normStem(name) {
+  return getStem(name).toLowerCase().replace(/(-pro|-ess|-pma|_pma)$/i, '');
+}
+
+function detectVersionQuick(fullPath, type) {
+  try {
+    if (type === 'json') {
+      const fd = fs.openSync(fullPath, 'r');
+      const buf = Buffer.alloc(8192);
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+      fs.closeSync(fd);
+      const head = buf.slice(0, bytesRead).toString('utf8');
+      if (!/"skeleton"\s*:/.test(head) && !/"bones"\s*:\s*\[/.test(head)) {
+        return null; // Not a Spine JSON
+      }
+      const m = head.match(/"spine"\s*:\s*"([^"]+)"/);
+      const raw = m ? m[1].trim() : 'unknown';
+      const mm = raw.match(/^(\d+)\.(\d+)/);
+      return { rawVersion: raw, runtimeVersion: mm ? `${mm[1]}.${mm[2]}` : '3.8' };
+    }
+    if (type === 'skel') {
+      const fd = fs.openSync(fullPath, 'r');
+      const buf = Buffer.alloc(160);
+      const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+      fs.closeSync(fd);
+      const ascii = buf.slice(0, bytesRead).toString('latin1').replace(/[^\x20-\x7e]/g, ' ');
+      const m = ascii.match(/\b((?:3\.[5-9]|4\.[0-3])\.\d+(?:\.\d+)?)\b/);
+      const raw = m ? m[1] : 'unknown';
+      const mm = raw.match(/^(\d+)\.(\d+)/);
+      return { rawVersion: raw, runtimeVersion: mm ? `${mm[1]}.${mm[2]}` : '3.8' };
+    }
+  } catch (_) {}
+  return null;
+}
+
+function isAtlasFileQuick(fullPath) {
+  try {
+    const fd = fs.openSync(fullPath, 'r');
+    const buf = Buffer.alloc(2048);
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    const head = buf.slice(0, bytesRead).toString('utf8');
+    return /(?:^|\n)\s*(?:size|format|filter|repeat|xy|bounds|rotate)\s*:/i.test(head);
+  } catch (_) {
+    return false;
+  }
+}
+
+function scanWorkspaceSpines() {
+  const results = [];
+
+  function walkDir(dir) {
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (_) {
+      return;
+    }
+
+    const files = [];
+    for (const e of entries) {
+      if (e.name.startsWith('.') || e.name === 'node_modules') continue;
+      const full = path.join(dir, e.name);
+      if (e.isDirectory()) {
+        walkDir(full);
+      } else if (e.isFile()) {
+        files.push({ name: e.name, full, ext: getExt(e.name) });
+      }
+    }
+
+    const skels = files.filter((f) => f.ext === '.json' || f.ext === '.skel');
+    if (skels.length === 0) return;
+
+    const atlases = files.filter((f) => {
+      if (f.ext === '.atlas' || f.ext === '.atlas.txt') return true;
+      if (f.ext === '.txt') return isAtlasFileQuick(f.full);
+      return false;
+    });
+    if (atlases.length === 0) return;
+
+    const images = files.filter((f) => IMAGE_EXTS.has(f.ext));
+    if (images.length === 0) return;
+
+    for (const skel of skels) {
+      const skelType = skel.ext === '.skel' ? 'skel' : 'json';
+      const ver = detectVersionQuick(skel.full, skelType);
+      if (!ver) continue;
+
+      const sStem = normStem(skel.name);
+      let matchedAtlas = atlases.find((a) => normStem(a.name) === sStem);
+      if (!matchedAtlas && atlases.length === 1) matchedAtlas = atlases[0];
+      if (!matchedAtlas) continue;
+
+      const relSkel = path.relative(WORKSPACE_ROOT, skel.full).replace(/\\/g, '/');
+      const relAtlas = path.relative(WORKSPACE_ROOT, matchedAtlas.full).replace(/\\/g, '/');
+      const relFolder = path.relative(WORKSPACE_ROOT, dir).replace(/\\/g, '/');
+
+      results.push({
+        name: getStem(skel.name),
+        folder: relFolder,
+        relPath: relSkel,
+        skeletonName: skel.name,
+        skeletonType: skelType,
+        skeletonUrl: '/workspace-file?path=' + encodeURIComponent(relSkel),
+        atlasName: matchedAtlas.name,
+        atlasRelPath: relAtlas,
+        atlasUrl: '/workspace-file?path=' + encodeURIComponent(relAtlas),
+        rawVersion: ver.rawVersion,
+        runtimeVersion: ver.runtimeVersion,
+        textures: images.map((im) => {
+          const relImg = path.relative(WORKSPACE_ROOT, im.full).replace(/\\/g, '/');
+          return {
+            name: im.name,
+            relPath: relImg,
+            url: '/workspace-file?path=' + encodeURIComponent(relImg)
+          };
+        })
+      });
+    }
+  }
+
+  for (const sub of SCAN_ROOTS) {
+    const abs = path.join(WORKSPACE_ROOT, sub);
+    if (fs.existsSync(abs)) walkDir(abs);
+  }
+
+  results.sort((a, b) => a.relPath.localeCompare(b.relPath));
+  return results;
+}
+
+function sendFile(res, filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  const mime = MIME_TYPES[ext] || 'application/octet-stream';
+  fs.readFile(filePath, (err, data) => {
+    if (err) {
+      res.writeHead(err.code === 'ENOENT' ? 404 : 500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(err.code === 'ENOENT' ? 'Not found' : 'Internal server error');
+      return;
+    }
+    res.writeHead(200, {
+      'Content-Type': mime,
+      'Cache-Control': 'no-cache'
+    });
+    res.end(data);
+  });
+}
+
+function isInsideDir(targetPath, rootDir) {
+  const rel = path.relative(rootDir, targetPath);
+  return rel && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function handleRequest(req, res) {
+  const parsedUrl = new URL(req.url, 'http://127.0.0.1');
+  const pathname = parsedUrl.pathname;
+
+  if (pathname === '/api/workspace-spines') {
+    const items = scanWorkspaceSpines();
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ root: WORKSPACE_ROOT, count: items.length, items }));
+    return;
+  }
+
+  if (pathname === '/workspace-file') {
+    const rel = parsedUrl.searchParams.get('path') || '';
+    const resolved = path.resolve(WORKSPACE_ROOT, rel);
+    if (!isInsideDir(resolved, WORKSPACE_ROOT)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Forbidden');
+      return;
+    }
+    sendFile(res, resolved);
+    return;
+  }
+
+  // Static files inside tools/spine-preview
+  let safeRel = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
+  safeRel = decodeURIComponent(safeRel);
+  const resolvedStatic = path.resolve(TOOL_DIR, safeRel);
+  if (resolvedStatic !== TOOL_DIR && !isInsideDir(resolvedStatic, TOOL_DIR)) {
+    res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Forbidden');
+    return;
+  }
+  sendFile(res, resolvedStatic);
+}
+
+function openBrowser(targetUrl) {
+  const cmd = process.platform === 'win32'
+    ? `start "" "${targetUrl}"`
+    : process.platform === 'darwin'
+      ? `open "${targetUrl}"`
+      : `xdg-open "${targetUrl}"`;
+  exec(cmd, () => {});
+}
+
+function startServer(port, retriesLeft) {
+  const server = http.createServer(handleRequest);
+  server.on('error', (err) => {
+    if (err.code === 'EADDRINUSE' && retriesLeft > 0) {
+      startServer(port + 1, retriesLeft - 1);
+      return;
+    }
+    console.error('[spine-preview] Server error:', err.message);
+    process.exit(1);
+  });
+  server.listen(port, '127.0.0.1', () => {
+    const url = `http://127.0.0.1:${port}/`;
+    console.log(`[spine-preview] Running at ${url}`);
+    console.log(`[spine-preview] Workspace root: ${WORKSPACE_ROOT}`);
+    console.log('[spine-preview] Press Ctrl+C to stop.');
+    if (!noOpen) openBrowser(url);
+  });
+}
+
+startServer(requestedPort, 10);

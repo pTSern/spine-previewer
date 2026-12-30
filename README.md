@@ -1,0 +1,37 @@
+# Spine Preview (Universal 3.x & 4.x Web Viewer)
+
+Standalone web-based Spine animation previewer supporting **Spine 3.5, 3.6, 3.7, 3.8, 4.0, 4.1, 4.2, and 4.3** with automatic version detection from `.json` and binary `.skel` headers.
+
+## Quick Start
+
+### Option 1: Zero-Setup Direct Browser Open (Drag & Drop)
+Double-click `tools/spine-preview/index.html` in any modern browser (Chrome, Edge, Firefox) and drag Spine files or an entire folder onto the window.
+
+### Option 2: Local Server + Workspace Browser
+Run from the project root (or double-click `tools/spine-preview/start.bat`):
+```powershell
+node tools/spine-preview/server.js
+```
+Opens `http://127.0.0.1:4177/` with both **Drag & Drop** and a **Workspace** tab listing all Spine assets found in `assets/` and `temp/` for 1-click preview.
+
+## Features
+- **Auto Version Detection**: Reads `"skeleton": { "spine": "..." }` in `.json` (with structural heuristic fallback) and binary headers in `.skel`, then dynamically loads the matching isolated WebGL runtime (`3.5`–`4.3`).
+- **Manual Runtime Override**: Top-right `Runtime` selector allows switching between `Auto` and any bundled version (`3.5`–`4.3`) on the fly without reloading the page.
+- **Node Tree & Live Property Inspector (Cocos / Spine Editor Style)**:
+  - Resizable, collapsible left **Node Tree** (`T`) with **Hierarchy** (Bones → Slots → Constraints) and **Draw Order** views, live search, expand/collapse all, and per-slot visibility / Alt+Click **Solo**.
+  - **Live Properties Panel** showing real-time **Position (X, Y)**, **Rotation**, **Scale (X, Y)**, **Shear (X, Y)**, animated Setup-Pose deltas (`Δ`), **World Transform & 2×2 Matrix**, inherit/transform mode, bone length, and clickable parent/children/slot links.
+  - **Interactive Live Overrides**: Edit any Bone transform or Slot attachment / RGBA color live to test poses, with 1-click per-node or global reset.
+  - **Interactive Cocos-Style Transform Gizmos & Mouse Controls**:
+    - **Middle Mouse Drag** grips/pans the camera across Animation, Atlas, and Contact Sheet views.
+    - Floating viewport toolbar switches Left-Mouse edit modes: **Select (`Q`)**, **Position (`W`)**, **Rotate (`E`)**, **Scale (`S`)**, and **Shear (`H`)** with X/Y/center interactive WebGL gizmos, live drag readout, `Shift` snapping, and `Ctrl+Z` undo.
+- **Atlas Image Preview & Spine Parts Baker**:
+  - **Atlas View (`2`)**: Interactive multi-page atlas texture viewer with cursor zoom, drag pan, region bounding boxes, labels, rotation indicators, unused-region detection, hover tooltips, and clickable upright region detail card.
+  - **Baked Parts (`3`) & Background Pre-Baking**: Automatically pre-bakes lightweight (`<=144px` WebP/PNG) part thumbnails in idle background slices (`<=5ms/tick`) after loading a skeleton so switching to `Baked Parts` is instant and crash-free even on 800-part atlases; un-rotates `90°`/`180°`/`270°` regions, supports `Trimmed` vs `Original` bounds, `Un-PMA`, and **Skeleton Slots** mode with **Mesh UV Cutout** & **Slot Tint**.
+  - View as a progressive lazy-loaded **Parts Grid** (click-to-zoom full-res lightbox & on-demand PNG export) or an async-chunked **Baked Contact Sheet** (auto-clamped to GPU-safe limits + `Sheet PNG` export + async non-blocking **`All Parts (.zip)`** batch export).
+- **Export Changes as `.zip` (`Ctrl+S` / Topbar `Export`)**:
+  - Live pending-changes badge on the topbar `Export` button tracks modified bones, slots, and hidden/soloed slots.
+  - Opens an Export dialog displaying exact before → after diffs, with two JSON patching modes (**Apply Overrides to Setup Pose** or **Bake Current Live Pose to Setup Pose**).
+  - Packages a ready-to-use `.zip` containing the patched `<name>.json` (or original `.skel`), `.atlas` + original lossless texture pages, structured `changes.json` diff manifest, optional `preview.png` viewport snapshot, and optional `parts/*.png` baked sprites.
+- **Flexible Drag & Drop & Playback**:
+  - Drop `.json`/`.skel` + `.atlas`/`.atlas.txt`/`.txt` + single/multi-page textures, entire folders, or files one-by-one.
+  - Play/Pause (`Space`), Frame Step (`←`/`→` @ 30fps), Timeline Scrubber, Loop, Speed Presets (`0.25×`–`2×`), Crossfade Mix, Multi-Skin Combiner (`Ctrl+Click`), Debug Overlays (`B`, `M`, Bounds, Paths, Clipping), Live Spine Events log, and PNG screenshot export.
