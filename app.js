@@ -8,6 +8,7 @@
   var Loader = global.SpineFileLoader;
   var EngineClass = global.SpinePreviewEngine;
   var InspectorClass = global.SpineNodeInspector;
+  var DopeSheetClass = global.SpineDopeSheet;
   var AtlasViewerClass = global.SpineAtlasViewer;
   var ExporterClass = global.SpineExporter;
 
@@ -17,6 +18,7 @@
   var state = {
     engine: null,
     inspector: null,
+    dopeSheet: null,
     atlasViewer: null,
     exporter: null,
     viewMode: 'animation', // 'animation' | 'atlas' | 'bake'
@@ -56,6 +58,20 @@
         onSpineEvent: onEngineSpineEvent,
         onInspectorTick: function () {
           if (state.inspector) state.inspector.refreshLiveValues();
+          if (state.dopeSheet) state.dopeSheet.onTimeTick();
+        },
+        onAnimationMutated: function (animName, newDuration) {
+          for (var ai = 0; ai < state.animations.length; ai++) {
+            if (state.animations[ai].name === animName) {
+              state.animations[ai].duration = newDuration;
+            }
+          }
+          if (state.engine && state.engine.currentAnimation === animName) {
+            var slider = $('timelineSlider');
+            if (slider) slider.max = String(newDuration > 0 ? newDuration : 1);
+            updateTimeLabel(state.engine.currentTime, newDuration);
+          }
+          renderAnimationList();
         },
         onChangesUpdate: function () {
           if (state.exporter) state.exporter.updateTopbarBadge();
@@ -73,6 +89,7 @@
       state.inspector = new InspectorClass(state.engine, {
         onSelectNode: function (sel, opts) {
           updateGizmoTargetLabel();
+          if (state.dopeSheet) state.dopeSheet.onNodeSelected(sel);
           if (sel && opts && opts.openProperties) {
             switchTab('properties');
           }
@@ -88,6 +105,46 @@
           setViewMode('atlas');
           if (state.atlasViewer) {
             state.atlasViewer.focusRegionByName(regionName);
+          }
+        },
+        isAutoKeyEnabled: function () {
+          return !!(state.dopeSheet && state.dopeSheet.autoKey);
+        },
+        onAutoKeyBone: function (boneIndex, propType, nextPose, pushUndo) {
+          if (state.dopeSheet) {
+            state.dopeSheet.recordAutoKeyBone(boneIndex, propType, nextPose, pushUndo);
+          }
+        },
+        onAutoKeySlot: function (slotIndex, propType, value, pushUndo) {
+          if (state.dopeSheet) {
+            state.dopeSheet.recordAutoKeySlot(slotIndex, propType, value, pushUndo);
+          }
+        }
+      });
+    }
+
+    if (DopeSheetClass) {
+      state.dopeSheet = new DopeSheetClass(state.engine, {
+        onToggle: function (opened) {
+          if (opened && state.viewMode !== 'animation') {
+            setViewMode('animation');
+          }
+        },
+        onAutoKeyChange: function () {
+          updateGizmoTargetLabel();
+        },
+        onPausePlayback: function () {
+          updatePlayIcon(false);
+        },
+        onSelectOwner: function (category, ownerIndex, ownerName) {
+          if (state.inspector && (category === 'bone' || category === 'slot')) {
+            state.inspector.selectNode({ type: category, index: ownerIndex, name: ownerName }, { openProperties: false, scrollIntoView: true });
+          }
+        },
+        onOverridesCleared: function () {
+          if (state.inspector) {
+            state.inspector.renderTree();
+            state.inspector.renderProperties();
           }
         }
       });
@@ -134,7 +191,10 @@
       setTransformTool: setTransformTool,
       undoLastTransform: undoLastTransform,
       switchTab: switchTab,
-      toggleTreeDock: toggleTreeDock
+      toggleTreeDock: toggleTreeDock,
+      toggleDopeSheet: function (force) {
+        if (state.dopeSheet) state.dopeSheet.toggle(force);
+      }
     };
   }
 
@@ -266,12 +326,13 @@
     var lbl = $('gizmoTargetLabel');
     if (!lbl || !state.engine) return;
     var target = state.engine.getActiveTransformBone();
+    var autoTag = (state.dopeSheet && state.dopeSheet.autoKey) ? ' ●KEY' : '';
     if (target && target.bone && target.bone.data) {
-      lbl.textContent = 'BONE: ' + target.bone.data.name;
+      lbl.textContent = 'BONE: ' + target.bone.data.name + autoTag;
       lbl.classList.remove('muted');
       lbl.classList.add('has-target');
     } else {
-      lbl.textContent = 'Pick a bone';
+      lbl.textContent = autoTag ? ('Pick a bone' + autoTag) : 'Pick a bone';
       lbl.classList.add('muted');
       lbl.classList.remove('has-target');
     }
@@ -610,11 +671,12 @@
       // Sync play/pause icon
       updatePlayIcon(true);
 
-      // Render lists, inspector, node tree & atlas viewer
+      // Render lists, inspector, dope sheet, node tree & atlas viewer
       renderAnimationList();
       renderSkinChips();
       renderInspector(bundle, meta);
       if (state.inspector) state.inspector.onSkeletonLoaded();
+      if (state.dopeSheet) state.dopeSheet.onSkeletonLoaded();
       if (state.atlasViewer) {
         state.atlasViewer.onSkeletonLoaded();
       }
@@ -675,6 +737,7 @@
     $('metaGrid').innerHTML = '<div class="empty-hint">No skeleton loaded</div>';
     $('assetFilesList').innerHTML = '<div class="empty-hint">None</div>';
     if (state.inspector) state.inspector.reset();
+    if (state.dopeSheet) state.dopeSheet.reset();
     if (state.atlasViewer) state.atlasViewer.reset();
     if (state.exporter) state.exporter.updateTopbarBadge();
     clearEventsLog();
@@ -818,13 +881,33 @@
           setGizmoReadout('');
           updateCanvasCursor(null);
           if (finished && finished.changed) {
-            state.undoStack.push({
-              boneIndex: finished.boneIndex,
-              prevOverride: finished.prevOverride
-            });
-            if (state.undoStack.length > 50) state.undoStack.shift();
-            if (state.inspector) {
-              state.inspector.refreshLiveValues();
+            if (state.dopeSheet && state.dopeSheet.autoKey && state.engine.currentAnimation) {
+              var bObj = state.engine.skeleton && state.engine.skeleton.bones[finished.boneIndex];
+              var lpSnap = bObj ? Object.assign({}, state.engine.getBoneLocalPose(bObj)) : null;
+              // Restore static boneOverride to pre-drag state so the newly recorded keyframe drives playback cleanly
+              if (finished.prevOverride) {
+                state.engine.boneOverrides[finished.boneIndex] = Object.assign({}, finished.prevOverride);
+              } else {
+                delete state.engine.boneOverrides[finished.boneIndex];
+              }
+              var propMap = { translate: 'translate', rotate: 'rotate', scale: 'scale', shear: 'shear' };
+              var pType = propMap[finished.tool];
+              if (lpSnap && pType) {
+                state.dopeSheet.recordAutoKeyBone(finished.boneIndex, pType, lpSnap, true);
+              }
+              if (state.inspector) {
+                state.inspector.renderTree();
+                state.inspector.refreshLiveValues();
+              }
+            } else {
+              state.undoStack.push({
+                boneIndex: finished.boneIndex,
+                prevOverride: finished.prevOverride
+              });
+              if (state.undoStack.length > 50) state.undoStack.shift();
+              if (state.inspector) {
+                state.inspector.refreshLiveValues();
+              }
             }
           }
         } else if (wasClick && state.engine && state.inspector) {
@@ -958,6 +1041,7 @@
       }
     }
     updateTimeLabel(current, duration);
+    if (state.dopeSheet) state.dopeSheet.onTimeTick();
   }
 
   function updateTimeLabel(current, duration) {
@@ -1065,6 +1149,7 @@
           updatePlayIcon(true);
           syncTimelineRange(anim.duration);
           renderAnimationList();
+          if (state.dopeSheet) state.dopeSheet.onAnimationChanged();
         });
         listEl.appendChild(btn);
       })(filtered[i]);
@@ -1227,7 +1312,37 @@
         var tagZ = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : '';
         if (tagZ !== 'input' && tagZ !== 'textarea' && state.activeBundle) {
           e.preventDefault();
-          undoLastTransform();
+          if (e.shiftKey && state.dopeSheet) {
+            state.dopeSheet.redo();
+          } else if (state.dopeSheet && state.dopeSheet.isOpen && state.dopeSheet.undoStack.length > 0) {
+            state.dopeSheet.undo();
+          } else {
+            undoLastTransform();
+          }
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'y' || e.key === 'Y')) {
+        var tagY = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : '';
+        if (tagY !== 'input' && tagY !== 'textarea' && state.activeBundle && state.dopeSheet) {
+          e.preventDefault();
+          state.dopeSheet.redo();
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'c' || e.key === 'C')) {
+        var tagC = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : '';
+        if (tagC !== 'input' && tagC !== 'textarea' && state.dopeSheet && state.dopeSheet.isOpen && Object.keys(state.dopeSheet.selectedKeys).length > 0) {
+          e.preventDefault();
+          state.dopeSheet.copySelectedKeys();
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && (e.key === 'v' || e.key === 'V')) {
+        var tagV = e.target && e.target.tagName ? e.target.tagName.toLowerCase() : '';
+        if (tagV !== 'input' && tagV !== 'textarea' && state.dopeSheet && state.dopeSheet.isOpen && state.dopeSheet.clipboard) {
+          e.preventDefault();
+          state.dopeSheet.pasteKeysAtPlayhead();
         }
         return;
       }
@@ -1257,8 +1372,22 @@
       if (e.key === '2') { setViewMode('atlas'); return; }
       if (e.key === '3') { setViewMode('bake'); return; }
       if (e.key === 't' || e.key === 'T') { toggleTreeDock(); return; }
+      if (e.key === 'd' || e.key === 'D') {
+        if (state.dopeSheet) state.dopeSheet.toggle();
+        return;
+      }
 
       if (!state.activeBundle) return;
+
+      if ((e.key === 'k' || e.key === 'K') && state.viewMode === 'animation' && state.dopeSheet) {
+        state.dopeSheet.keyOverridesOrSelectionNow();
+        return;
+      }
+      if ((e.key === 'Delete' || e.key === 'Backspace') && state.dopeSheet && state.dopeSheet.isOpen && Object.keys(state.dopeSheet.selectedKeys).length > 0) {
+        e.preventDefault();
+        state.dopeSheet.deleteSelectedKeys();
+        return;
+      }
 
       // Cocos-style Transform Mode hotkeys (Animation View)
       if (state.viewMode === 'animation') {

@@ -332,7 +332,11 @@
       }
     }
 
-    var totalChanges = bones.length + slots.length + hiddenSlots.length;
+    var animations = (engine && typeof engine.getModifiedAnimationsSummary === 'function')
+      ? engine.getModifiedAnimationsSummary()
+      : [];
+
+    var totalChanges = bones.length + slots.length + hiddenSlots.length + animations.length;
     return {
       bundleName: bundle ? bundle.name : '',
       skeletonName: bundle ? bundle.skeletonName : '',
@@ -347,6 +351,7 @@
       bones: bones,
       slots: slots,
       hiddenSlots: hiddenSlots,
+      animations: animations,
       soloSlotIndex: engine ? engine.soloSlotIndex : -1,
       totalChanges: totalChanges
     };
@@ -397,6 +402,12 @@
       chkHidden.disabled = !isJson;
     }
 
+    var chkAnim = $('chkExportAnimEdits');
+    if (chkAnim) {
+      chkAnim.checked = summary.animations.length > 0;
+      chkAnim.disabled = !isJson;
+    }
+
     // Render live changes diff list
     var listEl = $('exportChangesList');
     if (listEl) {
@@ -429,6 +440,16 @@
           var hNames = summary.hiddenSlots.slice(0, 6).map(function (h) { return h.name; }).join(', ');
           if (summary.hiddenSlots.length > 6) hNames += ' +' + (summary.hiddenSlots.length - 6) + ' more';
           addDiffRow(listEl, 'HIDE', 'badge-constraint', summary.hiddenSlots.length + ' hidden slot(s)', hNames);
+        }
+        for (var a = 0; a < summary.animations.length; a++) {
+          var am = summary.animations[a];
+          var durInfo = Math.abs(am.originalDuration - am.currentDuration) > 0.001
+            ? (' · ' + am.originalDuration.toFixed(2) + 's → ' + am.currentDuration.toFixed(2) + 's')
+            : (' · ' + am.currentDuration.toFixed(2) + 's');
+          var trackInfo = am.globalRetimed
+            ? ('retimed all tracks (' + am.timelinesCount + ')')
+            : (am.editedTracks.length + ' edited track(s)');
+          addDiffRow(listEl, 'ANIM', 'badge-constraint', am.name, trackInfo + durInfo);
         }
       }
     }
@@ -562,6 +583,31 @@
       }
     }
 
+    // Apply Dope Sheet animation edits cleanly in version-accurate JSON wire format
+    if (options.applyAnimEdits !== false && typeof this.engine.getModifiedAnimationNames === 'function') {
+      var modAnims = this.engine.getModifiedAnimationNames();
+      if (modAnims.length > 0) {
+        if (!json.animations) json.animations = {};
+        for (var ma = 0; ma < modAnims.length; ma++) {
+          var aName = modAnims[ma];
+          var patchedAnim = this.engine.serializeModifiedAnimationToJson(aName, json.animations[aName]);
+          if (patchedAnim) {
+            json.animations[aName] = patchedAnim;
+            // Ensure any event names referenced in animation exist in top-level json.events
+            if (Array.isArray(patchedAnim.events) && patchedAnim.events.length > 0) {
+              if (!json.events) json.events = {};
+              for (var evi = 0; evi < patchedAnim.events.length; evi++) {
+                var evName = patchedAnim.events[evi].name;
+                if (evName && !Object.prototype.hasOwnProperty.call(json.events, evName)) {
+                  json.events[evName] = {};
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     return JSON.stringify(json, null, 2);
   };
 
@@ -647,6 +693,7 @@
           bones: summary.bones,
           slots: summary.slots,
           hiddenSlots: summary.hiddenSlots,
+          animations: summary.animations,
           soloSlotIndex: summary.soloSlotIndex
         }
       };
@@ -746,6 +793,7 @@
     var opts = {
       patchMode: patchModeEl ? patchModeEl.value : 'overrides',
       applyHiddenSlots: !!($('chkExportApplyHidden') && $('chkExportApplyHidden').checked),
+      applyAnimEdits: !!($('chkExportAnimEdits') && $('chkExportAnimEdits').checked),
       includeSkeleton: !!($('chkExportSkeleton') && $('chkExportSkeleton').checked),
       includeAtlasAndTextures: !!($('chkExportAtlas') && $('chkExportAtlas').checked),
       includeManifest: !!($('chkExportManifest') && $('chkExportManifest').checked),

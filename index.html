@@ -16,6 +16,13 @@
             <path d="M4 6h16M4 12h10M4 18h14" stroke-linecap="round" />
           </svg>
         </button>
+        <button id="btnToggleDopeSheet" class="btn btn-icon" title="Toggle Spine Dope Sheet Panel (D)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <path d="M3 10h18M9 10v10" />
+            <path d="M13 15l2-2 2 2-2 2-2-2z" fill="currentColor" stroke="none" />
+          </svg>
+        </button>
         <div class="brand">
           <svg class="brand-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <circle cx="12" cy="5" r="2.2" />
@@ -286,7 +293,91 @@
               <button class="speed-pill active" data-speed="1">1×</button>
               <button class="speed-pill" data-speed="2">2×</button>
             </div>
+
+            <div class="divider-v"></div>
+
+            <button id="btnTransportDopeSheet" class="btn btn-xs ds-toggle-btn" type="button" title="Toggle Spine Dope Sheet Panel (D)">
+              <span class="ds-toggle-diamond">◆</span>
+              <span>Dope Sheet</span>
+              <span id="dopeSheetKeyBadge" class="ds-key-badge hidden">0</span>
+            </button>
           </div>
+
+          <!-- Horizontal Drag Resizer for Bottom Dope Sheet -->
+          <div id="dopeSheetResizer" class="ds-dock-resizer hidden" title="Drag to resize Dope Sheet"></div>
+
+          <!-- Collapsible Bottom Dock: Spine Dope Sheet -->
+          <section id="dopeSheetDock" class="dope-sheet-dock hidden" aria-label="Spine Dope Sheet">
+            <!-- Dope Sheet Header Toolbar -->
+            <div class="ds-toolbar">
+              <div class="ds-toolbar-left">
+                <span class="ds-title">Dope Sheet</span>
+                <span id="dsAnimBadge" class="ds-anim-badge hidden"></span>
+                <span id="dsAnimStats" class="ds-anim-stats">No animation</span>
+                <div class="divider-v ds-div"></div>
+                <button id="btnDsAutoKey" class="btn btn-xs ds-autokey-btn" type="button" title="Auto-Key: edits via gizmos or Properties automatically insert/update keyframes at playhead">
+                  <span class="ds-rec-dot"></span><span>Auto Key</span>
+                </button>
+                <button id="btnDsKeyNow" class="btn btn-xs btn-accent-soft" type="button" title="Key all modified overrides or selected bone/slot at current frame (K)">+ Key</button>
+                <button id="btnDsAddTrack" class="btn btn-xs" type="button" title="Add new bone, slot, or event track at current frame">+ Track ▾</button>
+                <button id="btnDsRetime" class="btn btn-xs" type="button" title="Quick animation timing: stretch, compress, shift, or reverse">Retime ▾</button>
+              </div>
+
+              <div class="ds-toolbar-right">
+                <input id="dsSearch" class="search-input ds-search" type="text" placeholder="Filter bone/slot..." />
+                <button id="btnDsFilterSelected" class="btn btn-xs" type="button" title="Show only tracks for the selected bone/slot">Selected</button>
+                <button id="btnDsLock" class="btn btn-xs" type="button" title="Lock Dope Sheet to current selection">Lock</button>
+                <div class="ds-cat-group" title="Toggle track categories">
+                  <button id="btnDsCatBones" class="btn btn-xs active" type="button">Bones</button>
+                  <button id="btnDsCatSlots" class="btn btn-xs active" type="button">Slots</button>
+                  <button id="btnDsCatOther" class="btn btn-xs active" type="button">Other</button>
+                </div>
+                <button id="btnDsExpandAll" class="btn btn-xs" type="button" title="Expand all track groups">Exp</button>
+                <button id="btnDsCollapseAll" class="btn btn-xs" type="button" title="Collapse all track groups">Col</button>
+                <div class="divider-v ds-div"></div>
+                <button id="btnDsSnap" class="btn btn-xs active" type="button" title="Snap keyframes to 30fps frames (hold Alt while dragging for free timing)">Snap</button>
+                <button id="btnDsZoomOut" class="btn btn-xs" type="button" title="Zoom out timeline">−</button>
+                <button id="btnDsZoomFit" class="btn btn-xs" type="button" title="Fit animation to timeline width">Fit</button>
+                <button id="btnDsZoomIn" class="btn btn-xs" type="button" title="Zoom in timeline">+</button>
+                <div class="divider-v ds-div"></div>
+                <button id="btnDsUndo" class="btn btn-xs" type="button" title="Undo Dope Sheet edit (Ctrl+Z)" disabled>↺</button>
+                <button id="btnDsRedo" class="btn btn-xs" type="button" title="Redo Dope Sheet edit (Ctrl+Y)" disabled>↻</button>
+                <button id="btnDsResetAnim" class="btn btn-xs btn-warn hidden" type="button" title="Revert all Dope Sheet edits on current animation">Reset</button>
+                <button id="btnCloseDopeSheet" class="btn btn-xs" type="button" title="Hide Dope Sheet (D)">✕</button>
+              </div>
+            </div>
+
+            <!-- Dope Sheet Split Body: Left Track Tree + Right Canvas Timeline -->
+            <div class="ds-body">
+              <div id="dsTreePane" class="ds-tree-pane">
+                <div class="ds-tree-header">
+                  <span>Tracks</span>
+                  <span class="muted">Live · Key</span>
+                </div>
+                <div id="dsTreeScroll" class="ds-tree-scroll">
+                  <div id="dsTreeRows" class="ds-tree-rows">
+                    <div class="empty-hint">Load a skeleton &amp; animation</div>
+                  </div>
+                </div>
+              </div>
+
+              <div id="dsTreeSplitter" class="ds-tree-splitter" title="Drag to resize track column"></div>
+
+              <div id="dsCanvasWrap" class="ds-canvas-wrap">
+                <canvas id="dsCanvas" class="ds-canvas"></canvas>
+                <div id="dsTooltip" class="ds-tooltip hidden"></div>
+              </div>
+            </div>
+
+            <!-- Quick Keyframe Property & Curve Inspector Strip -->
+            <div id="dsKeyInspector" class="ds-key-inspector">
+              <span class="ds-ki-hint">Load a skeleton to inspect &amp; edit animation keyframes.</span>
+            </div>
+
+            <!-- Floating Popover (+ Track / Retime) & Right-Click Context Menu -->
+            <div id="dsPopover" class="ds-popover hidden"></div>
+            <div id="dsContextMenu" class="ds-context-menu hidden"></div>
+          </section>
         </div>
 
         <!-- VIEW 2: Atlas Texture Preview & Region Inspector -->
@@ -548,13 +639,15 @@
               <div><kbd>Space</kbd> Play / Pause</div>
               <div><kbd>←</kbd> <kbd>→</kbd> Step 1 frame (30fps)</div>
               <div><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> Animation / Atlas / Baked Parts</div>
-              <div><kbd>T</kbd> Toggle Node Tree dock</div>
+              <div><kbd>T</kbd> Toggle Node Tree · <kbd>D</kbd> Toggle Dope Sheet</div>
+              <div><kbd>K</kbd> Key Modified / Selected at Playhead</div>
+              <div><kbd>Del</kbd> Delete Selected Keys · <kbd>Ctrl+C/V</kbd> Copy/Paste Keys</div>
               <div><kbd>F</kbd> Focus camera on selected node</div>
               <div><kbd>R</kbd> Reset camera / Fit</div>
               <div><kbd>B</kbd> Toggle Bones · <kbd>M</kbd> Toggle Mesh</div>
               <div><kbd>Q</kbd> Select · <kbd>W</kbd> Position · <kbd>E</kbd> Rotate · <kbd>S</kbd> Scale · <kbd>H</kbd> Shear</div>
               <div><kbd>LMB Drag</kbd> Edit Transform · <kbd>Shift</kbd> Snap · <kbd>MMB Drag</kbd> Camera Grip</div>
-              <div><kbd>Ctrl+Z</kbd> Undo Transform · <kbd>Ctrl+S</kbd> Export .zip</div>
+              <div><kbd>Ctrl+Z</kbd> / <kbd>Ctrl+Y</kbd> Undo / Redo · <kbd>Ctrl+S</kbd> Export .zip</div>
             </div>
           </div>
         </div>
@@ -620,6 +713,7 @@
             <div class="export-section-title">Include in ZIP Archive</div>
             <div class="export-checks-grid">
               <label class="toggle-item"><input id="chkExportSkeleton" type="checkbox" checked /><span>Modified Skeleton (.json/.skel)</span></label>
+              <label class="toggle-item"><input id="chkExportAnimEdits" type="checkbox" checked /><span>Apply Dope Sheet Anim Edits</span></label>
               <label class="toggle-item"><input id="chkExportAtlas" type="checkbox" checked /><span>Atlas &amp; Texture Pages</span></label>
               <label class="toggle-item"><input id="chkExportManifest" type="checkbox" checked /><span>Changes Diff (changes.json)</span></label>
               <label class="toggle-item"><input id="chkExportApplyHidden" type="checkbox" /><span>Clear Hidden Slots in JSON</span></label>
@@ -667,7 +761,9 @@
 
   <script src="./file-loader.js"></script>
   <script src="./spine-engine.js"></script>
+  <script src="./spine-timeline.js"></script>
   <script src="./node-inspector.js"></script>
+  <script src="./dope-sheet.js"></script>
   <script src="./exporter.js"></script>
   <script src="./atlas-viewer.js"></script>
   <script src="./app.js"></script>

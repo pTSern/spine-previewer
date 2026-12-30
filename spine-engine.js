@@ -174,6 +174,9 @@
     this.soloSlotIndex = -1;
     this.boneOverrides = {}; // { [boneIndex]: { x?, y?, rotation?, scaleX?, scaleY?, shearX?, shearY? } }
     this.slotOverrides = {}; // { [slotIndex]: { attachmentName?, color? } }
+    this.originalAnimations = {}; // { [animName]: { timelines, duration } }
+    this.modifiedAnimations = {}; // { [animName]: { editedTrackIds, editCount, originalDuration } }
+    this._sourceJsonCache = null;
     this._pickVerts = new Float32Array(2048);
     this._lastView = null;
     this._lastInspectorNotify = 0;
@@ -287,6 +290,9 @@
     this.soloSlotIndex = -1;
     this.boneOverrides = {};
     this.slotOverrides = {};
+    this.originalAnimations = {};
+    this.modifiedAnimations = {};
+    this._sourceJsonCache = null;
 
     this._resetGLState();
   };
@@ -1048,9 +1054,23 @@
     return (this.isV43 && bone.pose) ? bone.pose : bone;
   };
 
+  SpinePreviewEngine.prototype.getBoneSetupPose = function (bone) {
+    if (!bone || !bone.data) return null;
+    return (this.isV43 && bone.data.setupPose) ? bone.data.setupPose : bone.data;
+  };
+
   SpinePreviewEngine.prototype.getBoneWorldPose = function (bone) {
     if (!bone) return null;
     return (this.isV43 && bone.appliedPose) ? bone.appliedPose : bone;
+  };
+
+  SpinePreviewEngine.prototype.getSlotSetupColor = function (slot) {
+    if (!slot || !slot.data) return null;
+    return (this.isV43 && slot.data.setupPose) ? slot.data.setupPose.color : slot.data.color;
+  };
+
+  SpinePreviewEngine.prototype.isV4Runtime = function () {
+    return !!(this.runtimeVersion && this.runtimeVersion.charAt(0) === '4');
   };
 
   SpinePreviewEngine.prototype.getSlotActivePose = function (slot) {

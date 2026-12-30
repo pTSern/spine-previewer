@@ -813,6 +813,14 @@
         inp.addEventListener('change', function () {
           var val = parseFloat(inp.value);
           if (isFinite(val)) {
+            if (self.callbacks.isAutoKeyEnabled && self.callbacks.isAutoKeyEnabled() && self.callbacks.onAutoKeyBone) {
+              var lpCur = self.engine.getBoneLocalPose(bone);
+              var nextPose = lpCur ? Object.assign({}, lpCur) : { x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1, shearX: 0, shearY: 0 };
+              nextPose[key] = val;
+              var propType = (key === 'x' || key === 'y') ? 'translate' : ((key === 'scaleX' || key === 'scaleY') ? 'scale' : 'shear');
+              self.callbacks.onAutoKeyBone(boneIndex, propType, nextPose, true);
+              return;
+            }
             self.engine.setBoneOverride(boneIndex, key, val);
             localBadge.textContent = 'OVERRIDDEN';
             localBadge.classList.add('badge-warn');
@@ -866,8 +874,15 @@
     rotInput.step = '0.5';
     rotInput.className = 'axis-input';
 
-    var applyRot = function (val) {
+    var applyRot = function (val, pushUndo) {
       if (!isFinite(val)) return;
+      if (self.callbacks.isAutoKeyEnabled && self.callbacks.isAutoKeyEnabled() && self.callbacks.onAutoKeyBone) {
+        var lpCur = self.engine.getBoneLocalPose(bone);
+        var nextPose = lpCur ? Object.assign({}, lpCur) : { x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1, shearX: 0, shearY: 0 };
+        nextPose.rotation = val;
+        self.callbacks.onAutoKeyBone(boneIndex, 'rotate', nextPose, pushUndo !== false);
+        return;
+      }
       self.engine.setBoneOverride(boneIndex, 'rotation', val);
       localBadge.textContent = 'OVERRIDDEN';
       localBadge.classList.add('badge-warn');
@@ -875,16 +890,19 @@
       if (self._treeBoneModDots[boneIndex]) self._treeBoneModDots[boneIndex].classList.remove('hidden');
       self._syncToolbarBadges();
     };
+    var rotSliderUndoPending = true;
+    rotSlider.addEventListener('mousedown', function () { rotSliderUndoPending = true; });
     rotSlider.addEventListener('input', function () {
       var v = parseFloat(rotSlider.value);
       rotInput.value = fmt(v, 2);
-      applyRot(v);
+      applyRot(v, rotSliderUndoPending);
+      rotSliderUndoPending = false;
     });
     rotInput.addEventListener('change', function () {
       var v = parseFloat(rotInput.value);
       if (isFinite(v)) {
         rotSlider.value = String(Math.max(-180, Math.min(180, ((v + 180) % 360 + 360) % 360 - 180)));
-        applyRot(v);
+        applyRot(v, true);
       }
     });
 
@@ -1123,6 +1141,12 @@
 
     selEl.addEventListener('change', function () {
       var val = selEl.value;
+      if (self.callbacks.isAutoKeyEnabled && self.callbacks.isAutoKeyEnabled() && self.callbacks.onAutoKeySlot && val !== '__ANIM__') {
+        self.callbacks.onAutoKeySlot(slotIndex, 'attachment', val || null, true);
+        self.renderTree();
+        self.renderProperties();
+        return;
+      }
       if (val === '__ANIM__') {
         if (self.engine.slotOverrides[slotIndex]) {
           delete self.engine.slotOverrides[slotIndex].attachmentName;
@@ -1183,13 +1207,21 @@
     alphaLabel.className = 'mono-code alpha-val';
     alphaLabel.textContent = Math.round(clamp01(col.a) * 100) + '%';
 
+    var colorUndoPending = true;
     var applyColorOverride = function () {
       var rgba = hexToRgba01(colorPicker.value, parseFloat(alphaSlider.value));
-      self.engine.setSlotOverride(slotIndex, { color: rgba });
       hexSpan.textContent = colorPicker.value.toUpperCase();
       alphaLabel.textContent = Math.round(rgba.a * 100) + '%';
+      if (self.callbacks.isAutoKeyEnabled && self.callbacks.isAutoKeyEnabled() && self.callbacks.onAutoKeySlot) {
+        self.callbacks.onAutoKeySlot(slotIndex, 'color', rgba, colorUndoPending);
+        colorUndoPending = false;
+        return;
+      }
+      self.engine.setSlotOverride(slotIndex, { color: rgba });
       self._syncToolbarBadges();
     };
+    colorPicker.addEventListener('mousedown', function () { colorUndoPending = true; });
+    alphaSlider.addEventListener('mousedown', function () { colorUndoPending = true; });
     colorPicker.addEventListener('input', applyColorOverride);
     alphaSlider.addEventListener('input', applyColorOverride);
 
