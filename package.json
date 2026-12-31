@@ -1,0 +1,40 @@
+{
+  "name": "pts-spine-preview",
+  "version": "1.1.0",
+  "author": "pTSern",
+  "editor": ">=2.4.0",
+  "description": "In-Editor Spine 2D Previewer, Dope Sheet, Dual Compare & AI MCP / Code-Mode for Cocos Creator 2.4.x (with pts-cc-mcp Hub integration)",
+  "main": "./cocos/main.js",
+  "scene-script": "./cocos/scene-worker.js",
+  "panel": {
+    "main": "./cocos/panel.js",
+    "title": "pTS Spine Preview",
+    "type": "dockable",
+    "resizable": true,
+    "min-width": 720,
+    "min-height": 480,
+    "width": 1240,
+    "height": 780,
+    "save": true
+  },
+  "main-menu": {
+    "i18n:MAIN_MENU.package.title/pTS Spine Preview/Open Spine Preview": {
+      "message": "pts-spine-preview:open-panel"
+    },
+    "i18n:MAIN_MENU.package.title/pTS Spine Preview/Toggle Standalone MCP Server": {
+      "message": "pts-spine-preview:toggle-standalone-mcp"
+    }
+  },
+  "reload": {
+    "renderer": [
+      "cocos/panel.js",
+      "cocos/host-bootstrap.js"
+    ],
+    "ignore": [
+      "*.md",
+      ".git",
+      "README.md"
+    ]
+  },
+  "dependencies": {}
+}

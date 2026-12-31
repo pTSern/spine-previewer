@@ -1043,6 +1043,26 @@
         </div>
 
         <div class="export-modal-body">
+          <div id="cocosHostSection" class="export-section hidden">
+            <div class="export-section-title-row">
+              <span class="export-section-title">Cocos Creator 2.4.x · pts-cc-mcp Integration</span>
+              <span id="cocosPtsHubBadge" class="cocos-badge cocos-badge-muted">Checking…</span>
+            </div>
+            <div id="cocosPtsHubDetail" class="mcp-meta-line mono-code">Detecting pts-cc-mcp extension…</div>
+            <div class="mcp-sync-row">
+              <label class="toggle-item"><input id="chkCocosStandaloneMcp" type="checkbox" /><span>Activate Standalone MCP Server (separate from pts-cc-mcp)</span></label>
+              <div class="cocos-port-row">
+                <input id="inpCocosStandalonePort" class="cocos-port-input" type="number" min="1024" max="65535" value="4177" title="Standalone MCP Port" />
+                <button id="btnCocosApplyStandalonePort" class="btn btn-xs btn-secondary" type="button">Apply</button>
+                <button id="btnCocosStandaloneAuto" class="btn btn-xs" type="button" title="Auto: OFF when pts-cc-mcp Hub is connected, ON when absent">Auto</button>
+              </div>
+            </div>
+            <div id="cocosStandaloneStatus" class="mcp-meta-line mono-code">—</div>
+            <div class="mcp-sync-row">
+              <label class="toggle-item"><input id="chkCocosFollowSelection" type="checkbox" /><span>Follow Cocos Asset / Scene Node selection</span></label>
+            </div>
+          </div>
+
           <div class="export-section">
             <div class="export-section-title">Live Disk File Sync (AI Edits Disk → Live Preview Auto-Reloads)</div>
             <div class="mcp-sync-row">
@@ -1135,6 +1155,7 @@
     </div>
   </div>
 
+  <script src="./cocos/host-bootstrap.js"></script>
   <script src="./file-loader.js"></script>
   <script src="./spine-engine.js"></script>
   <script src="./spine-timeline.js"></script>

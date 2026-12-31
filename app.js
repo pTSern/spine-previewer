@@ -1943,20 +1943,59 @@
   }
 
   // =========================================================================
-  // Optional Workspace Browser (active when served by tools/spine-preview/server.js)
+  // Workspace Browser (Host Bridge in Cocos Creator 2.4.x OR HTTP server.js)
   // =========================================================================
 
+  var _wsUiBound = false;
+  var _wsRefreshTimer = 0;
+
+  function fetchWorkspaceSpinesList() {
+    var hb = global.__SPINE_HOST_BRIDGE__;
+    if (hb && typeof hb.listWorkspaceSpines === 'function') {
+      return Promise.resolve(hb.listWorkspaceSpines());
+    }
+    if (window.location.protocol === 'file:') {
+      return Promise.resolve(null);
+    }
+    return fetch('/api/workspace-spines').then(function (r) { return r.ok ? r.json() : null; });
+  }
+
   function probeWorkspaceServer() {
-    if (window.location.protocol === 'file:') return;
-    fetch('/api/workspace-spines')
-      .then(function (r) { return r.ok ? r.json() : null; })
+    var hb = global.__SPINE_HOST_BRIDGE__;
+    if (hb && typeof hb.onOpenWorkspaceItem === 'function') {
+      hb.onOpenWorkspaceItem(function (item) {
+        if (!item) return;
+        loadWorkspaceItem(item).then(function () {
+          if (item._requestedSkin && state.engine) {
+            state.selectedSkins = [item._requestedSkin];
+            state.engine.setSkins(state.selectedSkins);
+            renderSkinChips();
+          }
+          if (item._requestedAnimation && state.engine) {
+            state.engine.setAnimation(item._requestedAnimation, true);
+            renderAnimationList();
+          }
+        });
+      });
+    }
+    if (hb && typeof hb.onWorkspaceChanged === 'function') {
+      hb.onWorkspaceChanged(function () {
+        clearTimeout(_wsRefreshTimer);
+        _wsRefreshTimer = setTimeout(refreshWorkspace, 350);
+      });
+    }
+
+    fetchWorkspaceSpinesList()
       .then(function (data) {
         if (!data || !Array.isArray(data.items)) return;
         state.workspaceItems = data.items;
         $('tabBtnWorkspace').classList.remove('hidden');
         $('btnEmptyWorkspace').classList.remove('hidden');
-        $('wsSearch').addEventListener('input', renderWorkspaceList);
-        $('btnRefreshWorkspace').addEventListener('click', refreshWorkspace);
+        if (!_wsUiBound) {
+          _wsUiBound = true;
+          $('wsSearch').addEventListener('input', renderWorkspaceList);
+          $('btnRefreshWorkspace').addEventListener('click', refreshWorkspace);
+        }
         renderWorkspaceList();
       })
       .catch(function () {
@@ -1965,8 +2004,7 @@
   }
 
   function refreshWorkspace() {
-    fetch('/api/workspace-spines')
-      .then(function (r) { return r.ok ? r.json() : null; })
+    fetchWorkspaceSpinesList()
       .then(function (data) {
         if (data && Array.isArray(data.items)) {
           state.workspaceItems = data.items;

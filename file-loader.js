@@ -680,23 +680,43 @@
   }
 
   /**
-   * Builds a loadable bundle directly from a server-provided workspace item
-   * (used when running via tools/spine-preview/server.js).
+   * Builds a loadable bundle directly from a server-provided OR Cocos host-bridge workspace item.
+   * When hosted inside Cocos Creator 2.4.x (`__SPINE_HOST_BRIDGE__`), reads files directly via
+   * local fs/IPC as Blobs (zero HTTP server needed and zero WebGL CORS taint).
    */
   function fetchWorkspaceBundle(item, cacheBust) {
+    var hostBridge = global.__SPINE_HOST_BRIDGE__;
+    var useHostBridge = !!(hostBridge && typeof hostBridge.readWorkspaceFile === 'function');
     var bust = cacheBust ? ('&_t=' + Date.now()) : '';
-    var skelFetch = fetch(item.skeletonUrl + bust, { cache: 'no-store' }).then(function (r) {
-      if (!r.ok) throw new Error('HTTP ' + r.status + ' loading ' + item.skeletonName);
-      return item.skeletonType === 'skel' ? r.arrayBuffer() : r.text();
-    });
-    var atlasFetch = fetch(item.atlasUrl + bust, { cache: 'no-store' }).then(function (r) {
-      if (!r.ok) throw new Error('HTTP ' + r.status + ' loading ' + item.atlasName);
-      return r.text();
-    });
 
-    return Promise.all([skelFetch, atlasFetch]).then(function (res) {
+    var skelFetch = useHostBridge
+      ? hostBridge.readWorkspaceFile(item.relPath, item.skeletonType === 'skel' ? 'arrayBuffer' : 'text')
+      : fetch(item.skeletonUrl + bust, { cache: 'no-store' }).then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status + ' loading ' + item.skeletonName);
+        return item.skeletonType === 'skel' ? r.arrayBuffer() : r.text();
+      });
+
+    var atlasFetch = useHostBridge
+      ? hostBridge.readWorkspaceFile(item.atlasRelPath, 'text')
+      : fetch(item.atlasUrl + bust, { cache: 'no-store' }).then(function (r) {
+        if (!r.ok) throw new Error('HTTP ' + r.status + ' loading ' + item.atlasName);
+        return r.text();
+      });
+
+    var texturesFetch = useHostBridge
+      ? Promise.all((item.textures || []).map(function (t) {
+        return hostBridge.readWorkspaceFile(t.relPath, 'blob').then(function (blob) {
+          return { name: t.name, path: t.relPath || t.name, file: blob };
+        });
+      }))
+      : Promise.resolve((item.textures || []).map(function (t) {
+        return { name: t.name, path: t.relPath || t.name, url: t.url + bust };
+      }));
+
+    return Promise.all([skelFetch, atlasFetch, texturesFetch]).then(function (res) {
       var skelData = res[0];
       var atlasText = res[1];
+      var serverImages = res[2];
       var ver = item.skeletonType === 'skel'
         ? detectSkelVersion(skelData)
         : detectJsonVersion(skelData);
@@ -704,10 +724,6 @@
       var pageImages = {};
       var missingPages = [];
       var autoPma = atlasMeta.pma || /[-_]pma\b/i.test(item.atlasName);
-
-      var serverImages = (item.textures || []).map(function (t) {
-        return { name: t.name, path: t.relPath || t.name, url: t.url + bust };
-      });
 
       for (var i = 0; i < atlasMeta.pages.length; i++) {
         var pageName = atlasMeta.pages[i];
