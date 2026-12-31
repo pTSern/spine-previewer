@@ -1745,6 +1745,43 @@
   };
 
   /**
+   * Snaps all non-30fps sub-frame keyframe timestamps cleanly onto the exact 30fps grid,
+   * deduplicating any keys that collapse onto the same frame.
+   */
+  Engine.prototype.quantizeAnimationToFps = function (animName) {
+    var name = animName || this.currentAnimation;
+    var extracted = this.extractAnimationTracks(name);
+    if (!extracted.tracks.length) return false;
+
+    var updates = [];
+    for (var i = 0; i < extracted.tracks.length; i++) {
+      var tr = extracted.tracks[i];
+      var deduped = [];
+      for (var j = 0; j < tr.keys.length; j++) {
+        var k = tr.keys[j];
+        var nt = Math.max(0, r4(Math.round(k.time * FPS) / FPS));
+        var entry = {
+          frameIndex: k.frameIndex,
+          time: nt,
+          values: k.values,
+          curveType: k.curveType,
+          bezier: k.bezier ? k.bezier.slice() : [0.25, 0.25, 0.75, 0.75],
+          rawCurve: k.rawCurve,
+          timeDirty: Math.abs(nt - k.time) > TIME_EPS
+        };
+        if (deduped.length > 0 && Math.abs(nt - deduped[deduped.length - 1].time) <= TIME_EPS) {
+          deduped[deduped.length - 1] = entry;
+        } else {
+          deduped.push(entry);
+        }
+      }
+      updates.push({ trackId: tr.id, track: tr, keys: deduped });
+    }
+    var newDur = r4(Math.round((extracted.duration || 0) * FPS) / FPS);
+    return this.applyTrackMutations(name, updates, { isGlobal: true, explicitDuration: newDur });
+  };
+
+  /**
    * Scales all keyframe times across an entire animation (e.g. 0.5x = 2x faster, 1.5x = slower).
    */
   Engine.prototype.scaleEntireAnimationTiming = function (animName, scaleFactor, snapToFps) {

@@ -795,15 +795,18 @@
   };
 
   SpinePreviewEngine.prototype.stepFrame = function (deltaFrames, fps) {
-    var step = (deltaFrames || 1) / (fps || 30);
+    var rate = fps || 30;
     this.setPlaying(false);
-    var next = this.currentTime + step;
+    var curFrame = Math.round((this.currentTime || 0) * rate);
+    var maxFrame = this.duration > 0 ? Math.round(this.duration * rate) : 0;
+    var nextFrame = curFrame + (deltaFrames || 1);
     if (this.duration > 0) {
-      if (next < 0) next = this.duration + (next % this.duration);
-      else if (next > this.duration) next = next % this.duration;
+      if (nextFrame < 0) nextFrame = maxFrame;
+      else if (nextFrame > maxFrame) nextFrame = 0;
     } else {
-      next = 0;
+      nextFrame = 0;
     }
+    var next = Math.min(this.duration || 0, Math.max(0, nextFrame / rate));
     this.seek(next);
   };
 

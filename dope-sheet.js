@@ -27,6 +27,13 @@
     return Object.is(n, -0) ? '0' : String(n);
   }
 
+  function formatFrameLabel(t) {
+    var f = (t || 0) * FPS;
+    var nearest = Math.round(f);
+    if (Math.abs(f - nearest) < 0.02) return String(nearest);
+    return Number(f.toFixed(1)).toString();
+  }
+
   function clamp(v, lo, hi) {
     return Math.max(lo, Math.min(hi, v));
   }
@@ -1230,7 +1237,7 @@
               var desc = grp.category === 'bone'
                 ? self.engine.createTrackDescriptor('bone', grp.ownerIndex, 'rotate')
                 : self.engine.createTrackDescriptor('slot', grp.ownerIndex, 'attachment');
-              self._insertKeyOnTrackAtTime(desc, self.snapTime(self.engine.currentTime || 0, false));
+              self._insertKeyOnTrackAtTime(desc, self._resolveKeyWriteTime(desc));
             });
             gRow.appendChild(qkBtn);
           }
@@ -1298,7 +1305,7 @@
             e.stopPropagation();
             var desc = self.trackById['slot:' + uRow.ownerIndex + ':attachment'] ||
               self.engine.createTrackDescriptor('slot', uRow.ownerIndex, 'attachment');
-            self._insertKeyOnTrackAtTime(desc, self.snapTime(self.engine.currentTime || 0, false));
+            self._insertKeyOnTrackAtTime(desc, self._resolveKeyWriteTime(desc));
           });
           rowEl.appendChild(addBtn);
 
@@ -1474,6 +1481,10 @@
     return LEFT_PAD + t * this.pxPerSec - this.scrollX;
   };
 
+  SpineDopeSheet.prototype.timeToAlignedX = function (t) {
+    return Math.round(this.timeToX(t)) + 0.5;
+  };
+
   SpineDopeSheet.prototype.xToTime = function (x) {
     return Math.max(0, (x + this.scrollX - LEFT_PAD) / Math.max(1, this.pxPerSec));
   };
@@ -1484,6 +1495,134 @@
       return r4(Math.round(clamped * FPS) / FPS);
     }
     return r4(clamped);
+  };
+
+  /**
+   * Returns scoped keyframe timestamps (from Row 0 summary — focused bone/slot or all tracks).
+   */
+  SpineDopeSheet.prototype._getScopedKeyTimes = function () {
+    if (this.visibleRows && this.visibleRows.length > 0 && this.visibleRows[0].kind === 'summary' &&
+        Array.isArray(this.visibleRows[0].keyTimes)) {
+      return this.visibleRows[0].keyTimes;
+    }
+    return collectUniqueTimes(this.tracks);
+  };
+
+  /**
+   * Finds the closest existing keyframe time within the integer frame cell [frame - 0.49, frame + 0.49]
+   * so sub-frame keys (e.g. 0.64s = 19.2f) magnetically align with the playhead when scrubbing/stepping to frame 19.
+   */
+  SpineDopeSheet.prototype._findKeyInFrameCell = function (targetFrame, preferNearTime) {
+    var times = this._getScopedKeyTimes();
+    if (!times || times.length === 0) return null;
+    var refT = typeof preferNearTime === 'number' ? preferNearTime : (targetFrame / FPS);
+    var lo = (targetFrame - 0.49) / FPS;
+    var hi = (targetFrame + 0.49) / FPS;
+    var best = null;
+    var bestDist = Infinity;
+    for (var i = 0; i < times.length; i++) {
+      var kt = times[i];
+      if (kt < lo || kt > hi) continue;
+      var d = Math.abs(kt - refT);
+      if (d < bestDist) {
+        bestDist = d;
+        best = kt;
+      }
+    }
+    return best;
+  };
+
+  /**
+   * Resolves the exact timestamp to write when Auto-Key or Key-Dot runs.
+   * Preserves existing sub-frame keyframe timestamps instead of snapping away and spawning ghost duplicates!
+   */
+  SpineDopeSheet.prototype._resolveKeyWriteTime = function (trackOrNull) {
+    var curT = Math.max(0, r4(this.engine ? (this.engine.currentTime || 0) : 0));
+    var nearTol = 1 / (FPS * 2.2);
+
+    // 1. If targeting a specific track that already has a key right at/near playhead, update THAT exact key!
+    if (trackOrNull && Array.isArray(trackOrNull.keys)) {
+      var bestTrackT = null;
+      var bestTrackDist = nearTol;
+      for (var i = 0; i < trackOrNull.keys.length; i++) {
+        var d = Math.abs(trackOrNull.keys[i].time - curT);
+        if (d <= bestTrackDist) {
+          bestTrackDist = d;
+          bestTrackT = trackOrNull.keys[i].time;
+        }
+      }
+      if (bestTrackT !== null) return r4(bestTrackT);
+    }
+
+    // 2. If playhead is already standing on an existing scoped keyframe column (e.g. 0.64s = 19.2f), keep exact curT!
+    var scopedTimes = this._getScopedKeyTimes();
+    for (var j = 0; j < scopedTimes.length; j++) {
+      if (Math.abs(scopedTimes[j] - curT) <= TIME_EPS) {
+        return r4(scopedTimes[j]);
+      }
+    }
+
+    // 3. Otherwise apply standard snap setting
+    return this.snapTime(curT, false);
+  };
+
+  /**
+   * Steps playhead by +/- whole frames, snapping magnetically onto sub-frame keyframes in the target frame cell.
+   */
+  SpineDopeSheet.prototype.stepFrame = function (deltaFrames) {
+    if (!this.engine || !this.animName) return;
+    var curT = this.engine.currentTime || 0;
+    var dur = this.duration || 0;
+    var maxFrame = Math.max(0, Math.round(dur * FPS));
+    var curFrame = Math.round(curT * FPS);
+    var nextFrame = curFrame + (deltaFrames || 1);
+
+    if (dur > 0) {
+      if (nextFrame < 0) nextFrame = maxFrame;
+      else if (nextFrame > maxFrame) nextFrame = 0;
+    } else {
+      nextFrame = 0;
+    }
+
+    var nextTime = nextFrame / FPS;
+    if (this.snapToFps) {
+      var cellKey = this._findKeyInFrameCell(nextFrame, nextTime);
+      if (cellKey !== null) nextTime = cellKey;
+    }
+    if (dur > 0) nextTime = clamp(nextTime, 0, dur);
+
+    if (this.engine.playing) {
+      this.engine.setPlaying(false);
+      if (this.callbacks.onPausePlayback) this.callbacks.onPausePlayback();
+    }
+    this.engine.seek(r4(nextTime));
+    this.refreshLiveValues();
+    this.requestRedraw();
+  };
+
+  /**
+   * Jumps playhead directly to the previous (-1) or next (+1) keyframe in the active scope.
+   */
+  SpineDopeSheet.prototype.stepToAdjacentKey = function (dir) {
+    if (!this.engine || !this.animName) return;
+    var times = this._getScopedKeyTimes();
+    if (!times || times.length === 0) return;
+    var curT = this.engine.currentTime || 0;
+    var target = null;
+    if (dir > 0) {
+      for (var i = 0; i < times.length; i++) {
+        if (times[i] > curT + TIME_EPS) { target = times[i]; break; }
+      }
+      if (target === null) target = times[0];
+    } else {
+      for (var j = times.length - 1; j >= 0; j--) {
+        if (times[j] < curT - TIME_EPS) { target = times[j]; break; }
+      }
+      if (target === null) target = times[times.length - 1];
+    }
+    if (target !== null) {
+      this._scrubTo(target, true);
+    }
   };
 
   SpineDopeSheet.prototype.fitTimeline = function () {
@@ -1602,7 +1741,7 @@
 
     // Vertical frame gridlines
     for (var f = startFrame; f <= endFrame; f++) {
-      var fx = Math.round(this.timeToX(f / FPS)) + 0.5;
+      var fx = this.timeToAlignedX(f / FPS);
       if (fx < 0 || fx > cssW) continue;
       if (f % majorStep === 0) {
         ctx.strokeStyle = f === 0 ? 'rgba(91, 140, 255, 0.32)' : 'rgba(255, 255, 255, 0.085)';
@@ -1621,11 +1760,12 @@
 
     // Duration end vertical marker
     if (this.duration > 0 && durX >= 0 && durX <= cssW) {
+      var alignedDurX = this.timeToAlignedX(this.duration);
       ctx.strokeStyle = 'rgba(251, 191, 36, 0.52)';
       ctx.lineWidth = 1.5;
       ctx.beginPath();
-      ctx.moveTo(Math.round(durX) + 0.5, RULER_H);
-      ctx.lineTo(Math.round(durX) + 0.5, cssH);
+      ctx.moveTo(alignedDurX, RULER_H);
+      ctx.lineTo(alignedDurX, cssH);
       ctx.stroke();
       ctx.lineWidth = 1;
     }
@@ -1649,8 +1789,8 @@
     // Draw Box-Scale selection brackets if 2+ distinct times are selected
     var selSpan = this._getSelectedTimeSpan(dragPreviewMap);
     if (selSpan && selSpan.maxTime - selSpan.minTime > 0.002) {
-      var xL = this.timeToX(selSpan.minTime);
-      var xR = this.timeToX(selSpan.maxTime);
+      var xL = this.timeToAlignedX(selSpan.minTime);
+      var xR = this.timeToAlignedX(selSpan.maxTime);
       ctx.fillStyle = 'rgba(91, 140, 255, 0.08)';
       ctx.fillRect(xL, RULER_H, xR - xL, ROW_H);
       ctx.strokeStyle = '#739eff';
@@ -1708,7 +1848,7 @@
     ctx.textBaseline = 'top';
 
     for (var rf = startFrame; rf <= endFrame; rf++) {
-      var rfx = Math.round(this.timeToX(rf / FPS)) + 0.5;
+      var rfx = this.timeToAlignedX(rf / FPS);
       if (rfx < -10 || rfx > cssW + 10) continue;
       if (rf % majorStep === 0) {
         ctx.strokeStyle = '#64748b';
@@ -1730,7 +1870,7 @@
     // 3. Playhead Scrubber Line & Top Frame Badge
     if (this.animName) {
       var curT = this.engine ? (this.engine.currentTime || 0) : 0;
-      var phX = Math.round(this.timeToX(curT)) + 0.5;
+      var phX = this.timeToAlignedX(curT);
       if (phX >= -20 && phX <= cssW + 20) {
         // Vertical playhead line
         ctx.strokeStyle = this.autoKey ? '#ef4444' : '#38bdf8';
@@ -1741,9 +1881,9 @@
         ctx.stroke();
         ctx.lineWidth = 1;
 
-        // Top shield handle with current frame
-        var fText = String(Math.round(curT * FPS));
-        var badgeW = Math.max(22, fText.length * 7 + 10);
+        // Top shield handle with exact current frame (shows decimal e.g. 19.2 on sub-frame keys!)
+        var fText = formatFrameLabel(curT);
+        var badgeW = Math.max(24, Math.ceil(fText.length * 6.5) + 10);
         var bx = phX - badgeW * 0.5;
         ctx.fillStyle = this.autoKey ? '#ef4444' : '#38bdf8';
         ctx.beginPath();
@@ -1787,7 +1927,7 @@
 
   SpineDopeSheet.prototype._drawSummaryDiamonds = function (ctx, times, cy, color, filled, rowIndex) {
     for (var i = 0; i < times.length; i++) {
-      var x = this.timeToX(times[i]);
+      var x = this.timeToAlignedX(times[i]);
       if (x < -10 || x > this._canvasW + 10) continue;
       var isHov = this.hoveredHit && this.hoveredHit.rowIndex === rowIndex && Math.abs(this.hoveredHit.time - times[i]) <= TIME_EPS;
       var r = isHov ? 5.5 : 4.3;
@@ -1829,8 +1969,8 @@
     for (var i = 0; i < keys.length - 1; i++) {
       var t1 = getEffectiveTime(i);
       var t2 = getEffectiveTime(i + 1);
-      var x1 = this.timeToX(t1);
-      var x2 = this.timeToX(t2);
+      var x1 = this.timeToAlignedX(t1);
+      var x2 = this.timeToAlignedX(t2);
       if (x2 < -10 || x1 > this._canvasW + 10 || x2 <= x1 + 2) continue;
 
       var k1 = keys[i];
@@ -1881,7 +2021,7 @@
 
     // 2. Keyframe diamonds
     for (var j = 0; j < keys.length; j++) {
-      var kx = this.timeToX(getEffectiveTime(j));
+      var kx = this.timeToAlignedX(getEffectiveTime(j));
       if (kx < -12 || kx > this._canvasW + 12) continue;
 
       var uid = track.id + '@' + j;
@@ -1939,8 +2079,8 @@
     if (rowIdx === 0) {
       var span = this._getSelectedTimeSpan(null);
       if (span && span.maxTime - span.minTime > 0.002) {
-        var xL = this.timeToX(span.minTime);
-        var xR = this.timeToX(span.maxTime);
+        var xL = this.timeToAlignedX(span.minTime);
+        var xR = this.timeToAlignedX(span.maxTime);
         if (Math.abs(localX - (xL - 2)) <= 8) return { kind: 'scaleLeft', span: span };
         if (Math.abs(localX - (xR + 2)) <= 8) return { kind: 'scaleRight', span: span };
       }
@@ -1954,7 +2094,7 @@
       var bestFi = -1;
       var bestDist = hitTol;
       for (var i = 0; i < tr.keys.length; i++) {
-        var dx = Math.abs(this.timeToX(tr.keys[i].time) - localX);
+        var dx = Math.abs(this.timeToAlignedX(tr.keys[i].time) - localX);
         if (dx < bestDist) {
           bestDist = dx;
           bestFi = i;
@@ -1979,7 +2119,7 @@
       var bestT = null;
       var bestD = hitTol;
       for (var j = 0; j < row.keyTimes.length; j++) {
-        var d = Math.abs(this.timeToX(row.keyTimes[j]) - localX);
+        var d = Math.abs(this.timeToAlignedX(row.keyTimes[j]) - localX);
         if (d < bestD) {
           bestD = d;
           bestT = row.keyTimes[j];
@@ -2155,6 +2295,11 @@
           self.callbacks.onSelectOwner(hit.track.category, hit.track.ownerIndex, hit.track.ownerName, { source: 'dopesheet' });
         }
 
+        // Plain single-click on a keyframe aligns the playhead dead-center onto that key's exact timestamp!
+        if (!e.ctrlKey && !e.metaKey && !e.shiftKey) {
+          self._scrubTo(hit.time, true);
+        }
+
         self._renderKeyInspector();
         self.requestRedraw();
 
@@ -2184,6 +2329,10 @@
         }
         for (var c = 0; c < colKeys.length; c++) {
           self.selectedKeys[colKeys[c].uid] = { trackId: colKeys[c].trackId, frameIndex: colKeys[c].frameIndex };
+        }
+        // Plain click on Summary/Group diamond aligns playhead directly onto that key column!
+        if (!e.ctrlKey && !e.metaKey && !e.shiftKey) {
+          self._scrubTo(hit.time, true);
         }
         self._renderKeyInspector();
         self.requestRedraw();
@@ -2308,9 +2457,9 @@
           inter.curY = ly;
           inter.appliedDelta = delta;
 
-          var fFrom = Math.round(inter.anchorKeyOrigTime * FPS);
-          var fTo = Math.round((inter.anchorKeyOrigTime + delta) * FPS);
-          var fDiff = fTo - fFrom;
+          var fFrom = formatFrameLabel(inter.anchorKeyOrigTime);
+          var fTo = formatFrameLabel(inter.anchorKeyOrigTime + delta);
+          var fDiff = Number((delta * FPS).toFixed(1));
           inter.dragLabel = 'f' + fFrom + ' → f' + fTo + ' (' + (fDiff >= 0 ? '+' : '') + fDiff + 'f · ' + (inter.anchorKeyOrigTime + delta).toFixed(3) + 's)';
           self.requestRedraw();
           return;
@@ -2351,7 +2500,7 @@
             if (row.kind === 'track') {
               var tr = row.track;
               for (var k = 0; k < tr.keys.length; k++) {
-                var kx = self.timeToX(tr.keys[k].time);
+                var kx = self.timeToAlignedX(tr.keys[k].time);
                 if (kx >= minX && kx <= maxX) {
                   nextSel[tr.id + '@' + k] = { trackId: tr.id, frameIndex: k };
                 }
@@ -2419,7 +2568,14 @@
 
   SpineDopeSheet.prototype._scrubTo = function (rawTime, freeMode) {
     if (!this.engine || !this.animName) return;
-    var t = this.snapTime(rawTime, freeMode);
+    var t;
+    if (!freeMode && this.snapToFps) {
+      var targetFrame = Math.round(Math.max(0, rawTime) * FPS);
+      var keyInCell = this._findKeyInFrameCell(targetFrame, rawTime);
+      t = keyInCell !== null ? r4(keyInCell) : r4(targetFrame / FPS);
+    } else {
+      t = r4(Math.max(0, rawTime));
+    }
     if (this.engine.playing) {
       this.engine.setPlaying(false);
       if (this.callbacks.onPausePlayback) this.callbacks.onPausePlayback();
@@ -2432,26 +2588,26 @@
   SpineDopeSheet.prototype._showHoverTooltip = function (hit, clientX, clientY) {
     var tip = $('dsTooltip');
     if (!tip) return;
-    var fNum = Math.round((hit.time || 0) * FPS);
+    var fStr = formatFrameLabel(hit.time || 0);
     var html = '';
     if (hit.kind === 'key') {
       var valStr = formatKeyValueShort(hit.track, hit.key);
       var curveStr = hit.track.hasCurves ? (' · ' + hit.key.curveType) : '';
       html =
         '<div class="ds-tip-title">' + escapeHtml(hit.track.ownerName) + ' · ' + escapeHtml(hit.track.label) + '</div>' +
-        '<div class="ds-tip-meta">f' + fNum + ' (' + hit.time.toFixed(3) + 's)' + curveStr + '</div>' +
+        '<div class="ds-tip-meta">f' + fStr + ' (' + hit.time.toFixed(3) + 's)' + curveStr + '</div>' +
         (valStr ? '<div class="ds-tip-val">' + escapeHtml(valStr) + '</div>' : '');
     } else if (hit.kind === 'summaryKey') {
       var sumTracks = (hit.row && hit.row.scopedTracks) ? hit.row.scopedTracks : this.tracks;
       var cnt = this._collectKeysAtTime(sumTracks, hit.time).length;
       html =
         '<div class="ds-tip-title">' + (hit.row && hit.row.isFocused ? ('Focus: ' + escapeHtml(hit.row.focusName)) : 'Summary Column') + '</div>' +
-        '<div class="ds-tip-meta">f' + fNum + ' (' + hit.time.toFixed(3) + 's) · ' + cnt + ' key(s)</div>';
+        '<div class="ds-tip-meta">f' + fStr + ' (' + hit.time.toFixed(3) + 's) · ' + cnt + ' key(s)</div>';
     } else if (hit.kind === 'groupKey') {
       var gCnt = this._collectKeysAtTime(hit.row.tracks, hit.time).length;
       html =
         '<div class="ds-tip-title">' + escapeHtml(hit.row.ownerName) + '</div>' +
-        '<div class="ds-tip-meta">f' + fNum + ' (' + hit.time.toFixed(3) + 's) · ' + gCnt + ' key(s)</div>';
+        '<div class="ds-tip-meta">f' + fStr + ' (' + hit.time.toFixed(3) + 's) · ' + gCnt + ' key(s)</div>';
     }
     if (!html) { tip.classList.add('hidden'); return; }
     tip.innerHTML = html;
@@ -2578,14 +2734,16 @@
 
   SpineDopeSheet.prototype._onTrackKeyDotClick = function (track, shiftDelete) {
     if (!this.animName || !track.editableValues) return;
-    var t = this.snapTime(this.engine.currentTime || 0, false);
+    var curT = this.engine.currentTime || 0;
 
     // Check if key exists near playhead
     var matchIdx = -1;
+    var bestDist = 1 / (FPS * 2.2);
     for (var i = 0; i < track.keys.length; i++) {
-      if (Math.abs(track.keys[i].time - t) <= (1 / (FPS * 2.2))) {
+      var d = Math.abs(track.keys[i].time - curT);
+      if (d <= bestDist) {
+        bestDist = d;
         matchIdx = i;
-        break;
       }
     }
 
@@ -2599,7 +2757,8 @@
       return;
     }
 
-    // Add or update keyframe from current evaluated live pose!
+    // Add or update keyframe at exact resolved time (updates sub-frame key in-place without duplicating!)
+    var t = matchIdx >= 0 ? r4(track.keys[matchIdx].time) : this._resolveKeyWriteTime(track);
     this._insertKeyOnTrackAtTime(track, t);
   };
 
@@ -2727,7 +2886,7 @@
   SpineDopeSheet.prototype.keyOverridesOrSelectionNow = function () {
     if (!this.animName || !this.engine) return;
     this._pushUndo();
-    var t = this.snapTime(this.engine.currentTime || 0, false);
+    var t = this._resolveKeyWriteTime(null);
     var res = this.engine.keyOverridesOrSelectionAtTime(t, this.engine.selectedNode);
     if (res && res.keyedCount > 0) {
       this.refreshFromEngine(false);
@@ -2745,7 +2904,8 @@
   SpineDopeSheet.prototype.recordAutoKeyBone = function (boneIndex, propType, absLocalPose, pushUndo) {
     if (!this.autoKey || !this.animName || !this.engine) return false;
     if (pushUndo !== false) this._pushUndo();
-    var t = this.snapTime(this.engine.currentTime || 0, false);
+    var existingTr = this.trackById['bone:' + boneIndex + ':' + propType] || null;
+    var t = this._resolveKeyWriteTime(existingTr);
     var ok = this.engine.upsertBoneKeyframe(this.animName, boneIndex, propType, t, absLocalPose);
     if (ok) this.refreshFromEngine(false);
     return ok;
@@ -2754,7 +2914,10 @@
   SpineDopeSheet.prototype.recordAutoKeySlot = function (slotIndex, propType, value, pushUndo) {
     if (!this.autoKey || !this.animName || !this.engine) return false;
     if (pushUndo !== false) this._pushUndo();
-    var t = this.snapTime(this.engine.currentTime || 0, false);
+    var cProp = propType;
+    if (cProp === 'color' && this.engine.isV4Runtime()) cProp = 'rgba';
+    var existingTr = this.trackById['slot:' + slotIndex + ':' + cProp] || this.trackById['slot:' + slotIndex + ':' + propType] || null;
+    var t = this._resolveKeyWriteTime(existingTr);
     var ok = this.engine.upsertSlotKeyframe(this.animName, slotIndex, propType, t, value);
     if (ok) this.refreshFromEngine(false);
     return ok;
@@ -2763,7 +2926,8 @@
   SpineDopeSheet.prototype.recordAutoKeyDeform = function (slotIndex, attachment, deformArray, pushUndo, forceRecord) {
     if ((!this.autoKey && !forceRecord) || !this.animName || !this.engine) return false;
     if (pushUndo !== false) this._pushUndo();
-    var t = this.snapTime(this.engine.currentTime || 0, false);
+    var existingTr = this.trackById['slot:' + slotIndex + ':deform'] || null;
+    var t = this._resolveKeyWriteTime(existingTr);
     var ok = this.engine.upsertDeformKeyframe(this.animName, slotIndex, attachment, t, deformArray);
     if (ok) this.refreshFromEngine(false);
     return ok;
@@ -2772,7 +2936,8 @@
   SpineDopeSheet.prototype.recordAutoKeyDrawOrder = function (orderIndices, pushUndo, forceRecord) {
     if ((!this.autoKey && !forceRecord) || !this.animName || !this.engine) return false;
     if (pushUndo !== false) this._pushUndo();
-    var t = this.snapTime(this.engine.currentTime || 0, false);
+    var existingTr = this.trackById['global:drawOrder'] || null;
+    var t = this._resolveKeyWriteTime(existingTr);
     var ok = this.engine.upsertDrawOrderKeyframe(this.animName, t, orderIndices);
     if (ok) this.refreshFromEngine(false);
     return ok;
@@ -2834,7 +2999,9 @@
 
   SpineDopeSheet.prototype.pasteKeysAtPlayhead = function (targetTime) {
     if (!this.clipboard || !this.clipboard.items.length || !this.animName) return false;
-    var baseT = this.snapTime(typeof targetTime === 'number' ? targetTime : (this.engine.currentTime || 0), false);
+    var baseT = typeof targetTime === 'number'
+      ? this.snapTime(targetTime, false)
+      : this._resolveKeyWriteTime(null);
     this._pushUndo();
 
     var byTrack = {};
@@ -2973,8 +3140,8 @@
       self.refreshFromEngine(false);
     };
 
-    var frameField = makeCompactNumField('F', Math.round(kf.time * FPS), 1, 0, function (v) {
-      var nt = Math.max(0, r4(Math.round(v) / FPS));
+    var frameField = makeCompactNumField('F', Number(formatFrameLabel(kf.time)), 0.1, 0, function (v) {
+      var nt = Math.max(0, r4(v / FPS));
       commitSingleEdit(function (k) { k.time = nt; k.timeDirty = true; });
     });
     bar.appendChild(frameField);
@@ -3245,7 +3412,7 @@
 
     var title = document.createElement('div');
     title.className = 'ds-pop-title';
-    title.textContent = 'Add Track @ Current Frame (f' + Math.round((this.engine.currentTime || 0) * FPS) + ')';
+    title.textContent = 'Add Track @ Current Frame (f' + formatFrameLabel(this.engine.currentTime || 0) + ')';
     pop.appendChild(title);
 
     // Bone track quick-add
@@ -3269,7 +3436,7 @@
       var btn = makeKiBtn('+ ' + pt.charAt(0).toUpperCase() + pt.slice(1), function () {
         var bIdx = parseInt(boneSel.value, 10) || 0;
         var desc = self.trackById['bone:' + bIdx + ':' + pt] || self.engine.createTrackDescriptor('bone', bIdx, pt);
-        self._insertKeyOnTrackAtTime(desc, self.snapTime(self.engine.currentTime || 0, false));
+        self._insertKeyOnTrackAtTime(desc, self._resolveKeyWriteTime(desc));
         pop.classList.add('hidden');
       });
       bBtns.appendChild(btn);
@@ -3298,14 +3465,14 @@
       sBtns.appendChild(makeKiBtn('+ Attachment', function () {
         var sIdx = parseInt(slotSel.value, 10) || 0;
         var desc = self.trackById['slot:' + sIdx + ':attachment'] || self.engine.createTrackDescriptor('slot', sIdx, 'attachment');
-        self._insertKeyOnTrackAtTime(desc, self.snapTime(self.engine.currentTime || 0, false));
+        self._insertKeyOnTrackAtTime(desc, self._resolveKeyWriteTime(desc));
         pop.classList.add('hidden');
       }));
       sBtns.appendChild(makeKiBtn('+ Color', function () {
         var sIdx = parseInt(slotSel.value, 10) || 0;
         var cProp = self.engine.isV4Runtime() ? 'rgba' : 'color';
         var desc = self.trackById['slot:' + sIdx + ':' + cProp] || self.engine.createTrackDescriptor('slot', sIdx, cProp);
-        self._insertKeyOnTrackAtTime(desc, self.snapTime(self.engine.currentTime || 0, false));
+        self._insertKeyOnTrackAtTime(desc, self._resolveKeyWriteTime(desc));
         pop.classList.add('hidden');
       }));
       sBtns.appendChild(makeKiBtn('+ Mesh Deform', function () {
@@ -3330,7 +3497,7 @@
     evBtns.className = 'ds-pop-btns';
     evBtns.appendChild(makeKiBtn('+ Event Key', function () {
       var desc = self.trackById['global:event'] || self.engine.createTrackDescriptor('global', -1, 'event');
-      self._insertKeyOnTrackAtTime(desc, self.snapTime(self.engine.currentTime || 0, false));
+      self._insertKeyOnTrackAtTime(desc, self._resolveKeyWriteTime(desc));
       pop.classList.add('hidden');
     }));
     evBtns.appendChild(makeKiBtn('+ Draw Order Key', function () {
@@ -3434,6 +3601,17 @@
       self.refreshFromEngine(false);
       pop.classList.add('hidden');
     }));
+    opBtns.appendChild(makeKiBtn('⊞ Snap Keys → 30fps', function () {
+      self._pushUndo();
+      if (typeof self.engine.quantizeAnimationToFps === 'function') {
+        self.engine.quantizeAnimationToFps(self.animName);
+      } else {
+        self.engine.scaleEntireAnimationTiming(self.animName, 1, true);
+      }
+      self.selectedKeys = {};
+      self.refreshFromEngine(false);
+      pop.classList.add('hidden');
+    }));
     secOps.appendChild(opBtns);
     pop.appendChild(secOps);
 
@@ -3483,7 +3661,7 @@
     var selCount = Object.keys(this.selectedKeys).length;
 
     if (ctx.track && ctx.track.editableValues) {
-      addItem('Insert Key @ f' + Math.round((ctx.time || 0) * FPS), function () {
+      addItem('Insert Key @ f' + formatFrameLabel(ctx.time || 0), function () {
         self._insertKeyOnTrackAtTime(ctx.track, ctx.time || 0);
       });
     }
@@ -3491,7 +3669,7 @@
     if (selCount > 0) {
       addItem('Copy Selected (' + selCount + ')', function () { self.copySelectedKeys(); });
       if (this.clipboard) {
-        addItem('Paste @ f' + Math.round((ctx.time || 0) * FPS), function () {
+        addItem('Paste @ f' + formatFrameLabel(ctx.time || 0), function () {
           self.pasteKeysAtPlayhead(ctx.time);
         });
       }
@@ -3504,7 +3682,7 @@
       addSep();
       addItem('Delete Selected Key(s)', function () { self.deleteSelectedKeys(); }, true);
     } else if (this.clipboard) {
-      addItem('Paste Keys @ f' + Math.round((ctx.time || 0) * FPS), function () {
+      addItem('Paste Keys @ f' + formatFrameLabel(ctx.time || 0), function () {
         self.pasteKeysAtPlayhead(ctx.time);
       });
     }

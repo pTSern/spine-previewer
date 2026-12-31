@@ -1446,12 +1446,14 @@
     $('btnPlayPause').addEventListener('click', togglePlay);
     $('btnStepBack').addEventListener('click', function () {
       if (!state.activeBundle) return;
-      state.engine.stepFrame(-1, 30);
+      if (state.dopeSheet && state.dopeSheet.isOpen) state.dopeSheet.stepFrame(-1);
+      else state.engine.stepFrame(-1, 30);
       updatePlayIcon(false);
     });
     $('btnStepFwd').addEventListener('click', function () {
       if (!state.activeBundle) return;
-      state.engine.stepFrame(1, 30);
+      if (state.dopeSheet && state.dopeSheet.isOpen) state.dopeSheet.stepFrame(1);
+      else state.engine.stepFrame(1, 30);
       updatePlayIcon(false);
     });
 
@@ -1524,9 +1526,12 @@
   function updateTimeLabel(current, duration) {
     var cur = Math.max(0, current || 0);
     var dur = Math.max(0, duration || 0);
-    var fCur = Math.round(cur * 30);
-    var fTot = Math.round(dur * 30);
-    $('timeReadout').textContent = cur.toFixed(2) + 's / ' + dur.toFixed(2) + 's · f' + fCur + '/' + fTot;
+    var fmtF = function (sec) {
+      var f = sec * 30;
+      var n = Math.round(f);
+      return Math.abs(f - n) < 0.02 ? String(n) : Number(f.toFixed(1)).toString();
+    };
+    $('timeReadout').textContent = cur.toFixed(2) + 's / ' + dur.toFixed(2) + 's · f' + fmtF(cur) + '/' + fmtF(dur);
   }
 
   function setSpeed(val) {
@@ -1896,11 +1901,21 @@
         togglePlay();
       } else if (e.code === 'ArrowLeft') {
         e.preventDefault();
-        state.engine.stepFrame(-1, 30);
+        if (state.dopeSheet && state.dopeSheet.isOpen) state.dopeSheet.stepFrame(-1);
+        else state.engine.stepFrame(-1, 30);
         updatePlayIcon(false);
       } else if (e.code === 'ArrowRight') {
         e.preventDefault();
-        state.engine.stepFrame(1, 30);
+        if (state.dopeSheet && state.dopeSheet.isOpen) state.dopeSheet.stepFrame(1);
+        else state.engine.stepFrame(1, 30);
+        updatePlayIcon(false);
+      } else if (e.key === ',' && state.dopeSheet && state.dopeSheet.isOpen) {
+        e.preventDefault();
+        state.dopeSheet.stepToAdjacentKey(-1);
+        updatePlayIcon(false);
+      } else if (e.key === '.' && state.dopeSheet && state.dopeSheet.isOpen) {
+        e.preventDefault();
+        state.dopeSheet.stepToAdjacentKey(1);
         updatePlayIcon(false);
       } else if (e.key === 'f' || e.key === 'F') {
         if (state.inspector && state.inspector.selected) {
