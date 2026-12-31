@@ -1011,7 +1011,7 @@
       var canSave = isWorkspace && isJson && pending > 0 && !!(st && st.liveBridge && st.liveBridge.connected);
       btnSave.disabled = !canSave;
       btnSave.title = !isWorkspace
-        ? 'Save Tool -> Disk requires a Workspace Spine loaded via server.js (use Export .zip for dropped files)'
+        ? 'Save Tool -> Disk requires a Workspace Spine loaded from the Cocos project (use Export .zip for external dropped files)'
         : (!isJson
           ? 'Binary .skel cannot be patched directly on disk'
           : (pending === 0

@@ -1,13 +1,13 @@
 /**
- * SpineLiveBridge — Browser <-> server.js Live Sync & MCP Command Executor
+ * SpineLiveBridge — Cocos Creator 2.4.x Host Bridge (`__SPINE_HOST_BRIDGE__`) & MCP Command Executor
  *
  * Responsibilities:
- *  1. Connects via EventSource (/api/bridge/events) when hosted by tools/spine-preview/server.js.
+ *  1. Connects to Cocos Creator's main process (`cocos/main.js`) over Electron IPC (`__SPINE_HOST_BRIDGE__`).
  *  2. Registers active workspace Spine files for live watching -> auto hot-reloads in-place
  *     (preserving animation, time, skins, camera, selection, debug toggles) whenever an AI agent
  *     or external tool modifies .json / .atlas / .png on disk.
  *  3. Pushes live session state & user changes count so MCP `get_session_state` & `get_user_changes`
- *     are always fresh.
+ *     are always fresh (both via `pts-cc-mcp` Hub and optional Standalone MCP).
  *  4. Executes incoming MCP commands (`inspectSkeleton`, `inspectAnimation`, `getUserChanges`,
  *     `controlViewer`, `quickEdit`, `captureViewport`, `reloadFromDisk`).
  *  5. Drives the topbar Live Sync / MCP status pill + Connection Info modal.
@@ -83,9 +83,6 @@
     this.mcpInfo = null;
     this._lastMcpSessions = 0;
     this._lastBrowserClients = 1;
-    this._es = null;
-    this._workerPort = null;
-    this._workerPingTimer = 0;
     this._pushTimer = 0;
     this._pulseTimer = 0;
     this._toastTimer = 0;
@@ -103,22 +100,13 @@
     var sendFocus = function (isFocused) {
       self.focused = !!isFocused;
       if (isFocused) self.lastActiveAt = Date.now();
-      if (!self.connected) return;
-      var payload = {
+      if (!self.connected || !self._hostBridge || typeof self._hostBridge.sendFocus !== 'function') return;
+      self._hostBridge.sendFocus({
         clientId: self.clientId,
         focused: self.focused,
         visibilityState: document.visibilityState || 'visible',
         lastActiveAt: self.lastActiveAt
-      };
-      if (self._hostBridge && typeof self._hostBridge.sendFocus === 'function') {
-        self._hostBridge.sendFocus(payload);
-        return;
-      }
-      fetch('/api/bridge/focus', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      }).catch(function () {});
+      });
     };
 
     window.addEventListener('focus', function () { sendFocus(true); });
@@ -146,11 +134,7 @@
     this._hostBridge = global.__SPINE_HOST_BRIDGE__ || this._hostBridge;
     if (this._hostBridge && typeof this._hostBridge.connect === 'function') {
       this._connectHostBridge();
-      return;
     }
-    if (window.location.protocol === 'file:') return;
-    this._connect();
-    this._fetchMcpInfo();
   };
 
   SpineLiveBridge.prototype._onConnectedPayload = function (info) {
@@ -191,170 +175,12 @@
     });
   };
 
-  SpineLiveBridge.prototype._connect = function () {
-    var self = this;
-    // Prefer SharedWorker multiplexer so 10+ tabs share 1 single HTTP/1.1 SSE connection
-    // and duplicated tabs are guaranteed unique clientIds without colliding!
-    if (typeof SharedWorker === 'function') {
-      try {
-        var worker = new SharedWorker('./bridge-worker.js?v=1', { name: 'spine-preview-bridge' });
-        var port = worker.port;
-        this._workerPort = port;
-        var workerReady = false;
-        var fallbackTimer = setTimeout(function () {
-          if (!workerReady) {
-            try { port.close(); } catch (_) {}
-            self._workerPort = null;
-            self._connectDirectSse();
-          }
-        }, 2000);
-
-        port.onmessage = function (ev) {
-          var msg = ev.data || {};
-          if (msg.type === 'assigned') {
-            workerReady = true;
-            clearTimeout(fallbackTimer);
-            if (msg.clientId && msg.clientId !== self.clientId) {
-              self.clientId = msg.clientId;
-              persistTabClientId(self.clientId);
-            }
-            return;
-          }
-          if (msg.type === 'connected') {
-            workerReady = true;
-            clearTimeout(fallbackTimer);
-            self._onConnectedPayload(msg.data || {});
-            return;
-          }
-          if (msg.type === 'file-changed') {
-            self._onDiskFileChanged(msg.data || {});
-            return;
-          }
-          if (msg.type === 'mcp-activity') {
-            var act = msg.data || {};
-            self._pulsePill(act.tool || 'mcp', act.mcpSessions, act.browserClients);
-            return;
-          }
-          if (msg.type === 'roster-update') {
-            var r = msg.data || {};
-            self._updatePill(self.connected ? 'connected' : 'reconnecting', r.mcpSessions, r.browserClients);
-            return;
-          }
-          if (msg.type === 'command') {
-            self._handleCommand(msg.data || {});
-            return;
-          }
-          if (msg.type === 'status' && msg.status === 'reconnecting') {
-            self.connected = false;
-            self._updatePill('reconnecting', 0, self._lastBrowserClients);
-          }
-        };
-
-        worker.onerror = function () {
-          if (!workerReady) {
-            clearTimeout(fallbackTimer);
-            self._workerPort = null;
-            self._connectDirectSse();
-          }
-        };
-
-        port.start();
-        port.postMessage({
-          type: 'hello',
-          preferredClientId: this.clientId,
-          tabNonce: this.tabNonce
-        });
-
-        clearInterval(this._workerPingTimer);
-        this._workerPingTimer = setInterval(function () {
-          if (self._workerPort) {
-            try { self._workerPort.postMessage({ type: 'ping' }); } catch (_) {}
-          }
-        }, 7000);
-
-        window.addEventListener('beforeunload', function () {
-          try { if (self._workerPort) self._workerPort.postMessage({ type: 'bye' }); } catch (_) {}
-        });
-        return;
-      } catch (_) {
-        this._workerPort = null;
-      }
-    }
-    this._connectDirectSse();
-  };
-
-  SpineLiveBridge.prototype._connectDirectSse = function () {
-    var self = this;
-    if (this._es) {
-      try { this._es.close(); } catch (_) {}
-      this._es = null;
-    }
-
-    var url = '/api/bridge/events?clientId=' + encodeURIComponent(this.clientId) + '&tabNonce=' + encodeURIComponent(this.tabNonce);
-    var es = new EventSource(url);
-    this._es = es;
-
-    es.addEventListener('connected', function (e) {
-      try {
-        var info = JSON.parse(e.data || '{}');
-        self._onConnectedPayload(info);
-      } catch (_) {
-        self._onConnectedPayload({});
-      }
-    });
-
-    es.addEventListener('file-changed', function (e) {
-      try {
-        var data = JSON.parse(e.data || '{}');
-        self._onDiskFileChanged(data);
-      } catch (_) {}
-    });
-
-    es.addEventListener('mcp-activity', function (e) {
-      try {
-        var data = JSON.parse(e.data || '{}');
-        self._pulsePill(data.tool || 'mcp', data.mcpSessions, data.browserClients);
-      } catch (_) {}
-    });
-
-    es.addEventListener('roster-update', function (e) {
-      try {
-        var data = JSON.parse(e.data || '{}');
-        self._updatePill(self.connected ? 'connected' : 'reconnecting', data.mcpSessions, data.browserClients);
-      } catch (_) {}
-    });
-
-    es.addEventListener('command', function (e) {
-      var cmd;
-      try {
-        cmd = JSON.parse(e.data || '{}');
-      } catch (_) {
-        return;
-      }
-      self._handleCommand(cmd);
-    });
-
-    es.onerror = function () {
-      self.connected = false;
-      self._updatePill('reconnecting', 0, self._lastBrowserClients);
-    };
-
-    window.addEventListener('beforeunload', function () {
-      if (navigator.sendBeacon) {
-        try {
-          var blob = new Blob([JSON.stringify({ clientId: self.clientId })], { type: 'application/json' });
-          navigator.sendBeacon('/api/bridge/disconnect', blob);
-        } catch (_) {}
-      }
-    });
-  };
-
   SpineLiveBridge.prototype._fetchMcpInfo = function () {
     var self = this;
-    var req = (this._hostBridge && typeof this._hostBridge.getMcpInfo === 'function')
-      ? this._hostBridge.getMcpInfo()
-      : fetch('/api/mcp/info').then(function (r) { return r.ok ? r.json() : null; });
-    return Promise.resolve(req)
+    if (!this._hostBridge || typeof this._hostBridge.getMcpInfo !== 'function') {
+      return Promise.resolve(null);
+    }
+    return Promise.resolve(this._hostBridge.getMcpInfo())
       .then(function (data) {
         if (!data) return null;
         self.mcpInfo = data;
@@ -571,7 +397,7 @@
     var self = this;
     var infoPromise = (this._hostBridge && typeof this._hostBridge.getMcpInfo === 'function')
       ? Promise.resolve(this._hostBridge.getMcpInfo())
-      : fetch('/api/mcp/info').then(function (r) { return r.ok ? r.json() : self.mcpInfo; });
+      : Promise.resolve(self.mcpInfo);
 
     infoPromise
       .then(function (info) {
@@ -797,7 +623,7 @@
   };
 
   SpineLiveBridge.prototype.pushStateNow = function () {
-    if (!this.connected) return;
+    if (!this.connected || !this._hostBridge || typeof this._hostBridge.pushState !== 'function') return;
     var self = this;
     var st = this.app.state;
     var exporter = st && st.exporter;
@@ -810,14 +636,7 @@
       changesSummary: exporter ? exporter.getChangesSummary() : null,
       changeSeq: this.changeSeq
     };
-    var req = (this._hostBridge && typeof this._hostBridge.pushState === 'function')
-      ? Promise.resolve(this._hostBridge.pushState(body))
-      : fetch('/api/bridge/state', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body)
-      }).then(function (r) { return r.ok ? r.json() : null; });
-    req.then(function (res) {
+    Promise.resolve(this._hostBridge.pushState(body)).then(function (res) {
       if (res && typeof res.browserClients === 'number') {
         self._updatePill('connected', res.mcpSessions || 0, res.browserClients);
       }
@@ -831,6 +650,9 @@
     var exporter = st && st.exporter;
     if (!bundle || !bundle._workspaceItem || bundle.skeletonType !== 'json' || !exporter) {
       return Promise.reject(new Error('Direct disk save requires a Workspace Spine .json loaded from project.'));
+    }
+    if (!this._hostBridge || typeof this._hostBridge.saveToDisk !== 'function') {
+      return Promise.reject(new Error('Cocos Creator host bridge is unavailable.'));
     }
     var detailed = exporter.getDetailedChangesForAI({
       includePatchedJson: true,
@@ -848,20 +670,7 @@
       patchedSkeletonJson: detailed.patchedSkeletonJson,
       backup: true
     };
-    var saveReq = (this._hostBridge && typeof this._hostBridge.saveToDisk === 'function')
-      ? Promise.resolve(this._hostBridge.saveToDisk(payload))
-      : fetch('/api/bridge/save-to-disk', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload)
-      }).then(function (r) {
-        return r.json().then(function (data) {
-          if (!r.ok) throw new Error((data && data.error) || ('HTTP ' + r.status));
-          return data;
-        });
-      });
-
-    return saveReq.then(function (data) {
+    return Promise.resolve(this._hostBridge.saveToDisk(payload)).then(function (data) {
       if (!data || !data.applied) {
         throw new Error((data && data.error) || 'Failed saving to disk');
       }
@@ -967,17 +776,6 @@
   // MCP Incoming Command Dispatcher
   // =========================================================================
 
-  SpineLiveBridge.prototype._reply = function (requestId, ok, resultOrError) {
-    var body = ok
-      ? { requestId: requestId, ok: true, result: resultOrError }
-      : { requestId: requestId, ok: false, error: String(resultOrError && resultOrError.message ? resultOrError.message : resultOrError) };
-    return fetch('/api/bridge/reply', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    }).catch(function () {});
-  };
-
   SpineLiveBridge.prototype._dispatchCommandAsync = function (action, payload) {
     var self = this;
     return Promise.resolve().then(function () {
@@ -990,19 +788,6 @@
       if (action === 'quickEdit') return self._cmdQuickEdit(payload);
       if (action === 'captureViewport') return self._cmdCaptureViewport(payload);
       throw new Error('Unsupported viewer command: ' + action);
-    });
-  };
-
-  SpineLiveBridge.prototype._handleCommand = function (cmd) {
-    var self = this;
-    var reqId = cmd.requestId;
-    var action = cmd.action;
-    var payload = cmd.payload || {};
-
-    this._dispatchCommandAsync(action, payload).then(function (result) {
-      self._reply(reqId, true, result);
-    }).catch(function (err) {
-      self._reply(reqId, false, err);
     });
   };
 

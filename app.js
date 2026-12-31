@@ -1943,7 +1943,7 @@
   }
 
   // =========================================================================
-  // Workspace Browser (Host Bridge in Cocos Creator 2.4.x OR HTTP server.js)
+  // Workspace Browser (Cocos Creator 2.4.x Host Bridge)
   // =========================================================================
 
   var _wsUiBound = false;
@@ -1954,10 +1954,7 @@
     if (hb && typeof hb.listWorkspaceSpines === 'function') {
       return Promise.resolve(hb.listWorkspaceSpines());
     }
-    if (window.location.protocol === 'file:') {
-      return Promise.resolve(null);
-    }
-    return fetch('/api/workspace-spines').then(function (r) { return r.ok ? r.json() : null; });
+    return Promise.resolve(null);
   }
 
   function probeWorkspaceServer() {
