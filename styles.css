@@ -357,6 +357,94 @@ html, body {
   min-height: 0;
   background: #1b1e26;
   overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.viewport-split-area {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: row;
+  overflow: hidden;
+}
+
+.viewport-split-area.dual-vertical {
+  flex-direction: column;
+}
+
+.dual-pane {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  background: #1b1e26;
+}
+
+.dual-disk-pane {
+  order: 1;
+}
+
+.dual-splitter {
+  order: 2;
+  flex: 0 0 6px;
+  background: var(--bg-panel);
+  border-left: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  cursor: col-resize;
+  position: relative;
+  z-index: 12;
+  transition: background 0.12s;
+}
+
+.dual-splitter::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: 2px;
+  height: 28px;
+  border-radius: 2px;
+  background: var(--border-strong);
+}
+
+.dual-splitter:hover,
+.dual-splitter.dragging {
+  background: rgba(91, 140, 255, 0.25);
+}
+
+.dual-splitter:hover::after,
+.dual-splitter.dragging::after {
+  background: var(--accent);
+}
+
+.viewport-split-area.dual-vertical .dual-splitter {
+  border-left: none;
+  border-right: none;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  cursor: row-resize;
+}
+
+.viewport-split-area.dual-vertical .dual-splitter::after {
+  width: 28px;
+  height: 2px;
+}
+
+.dual-tool-pane {
+  order: 3;
+}
+
+.viewport-split-area.dual-swapped .dual-tool-pane {
+  order: 1;
+}
+
+.viewport-split-area.dual-swapped .dual-disk-pane {
+  order: 3;
 }
 
 .gl-canvas {
@@ -3840,4 +3928,339 @@ kbd {
   line-height: 1.6;
   color: var(--text-muted);
   user-select: text;
+}
+
+/* =========================================================================
+   Dual Screen Mode (Disk Version vs Editing Tool) & Multi-Window Roster
+   ========================================================================= */
+
+.mode-btn-dual {
+  position: relative;
+}
+
+.mode-dot-alert {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #fbbf24;
+  box-shadow: 0 0 6px rgba(251, 191, 36, 0.9);
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.dual-toolbar {
+  height: 34px;
+  flex-shrink: 0;
+  background: linear-gradient(180deg, #1f232e 0%, #191d26 100%);
+  border-bottom: 1px solid var(--border);
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  overflow: hidden;
+  z-index: 14;
+}
+
+.dual-toolbar-group {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex-wrap: nowrap;
+}
+
+.dual-brand-tag {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(91, 140, 255, 0.2);
+  border: 1px solid rgba(91, 140, 255, 0.45);
+  color: #bcd2ff;
+  flex-shrink: 0;
+}
+
+.dual-diff-pill {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 260px;
+}
+
+.dual-diff-pill.synced {
+  background: rgba(34, 197, 94, 0.14);
+  border: 1px solid rgba(74, 222, 128, 0.35);
+  color: #86efac;
+}
+
+.dual-diff-pill.edited {
+  background: rgba(91, 140, 255, 0.16);
+  border: 1px solid rgba(91, 140, 255, 0.45);
+  color: #bfdbfe;
+}
+
+.dual-diff-pill.conflict {
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(251, 191, 36, 0.55);
+  color: #fde68a;
+}
+
+.dual-pane-badge {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 11;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  background: rgba(16, 19, 27, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  backdrop-filter: blur(6px);
+  pointer-events: none;
+  max-width: calc(100% - 20px);
+}
+
+.dual-pane-badge.disk {
+  border-color: rgba(74, 222, 128, 0.45);
+}
+
+.dual-pane-badge.tool {
+  border-color: rgba(91, 140, 255, 0.5);
+}
+
+.dual-pane-badge.dual-pulse {
+  animation: dualPulseBorder 1.1s ease-out;
+}
+
+@keyframes dualPulseBorder {
+  0% {
+    box-shadow: 0 0 0 0 rgba(74, 222, 128, 0.8);
+    background: rgba(22, 54, 34, 0.94);
+  }
+  100% {
+    box-shadow: 0 0 0 12px rgba(74, 222, 128, 0);
+    background: rgba(16, 19, 27, 0.86);
+  }
+}
+
+.dual-pane-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.dual-pane-dot.disk {
+  background: #4ade80;
+  box-shadow: 0 0 6px rgba(74, 222, 128, 0.85);
+}
+
+.dual-pane-dot.tool {
+  background: #5b8cff;
+  box-shadow: 0 0 6px rgba(91, 140, 255, 0.85);
+}
+
+.dual-pane-title {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #f1f5f9;
+  white-space: nowrap;
+}
+
+.dual-pane-meta {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dual-pane-meta.updated {
+  color: #4ade80;
+  font-weight: 600;
+}
+
+.dual-pane-meta.dirty {
+  color: #fbbf24;
+  font-weight: 600;
+}
+
+.dual-pane-meta.err {
+  color: #f87171;
+  font-weight: 600;
+}
+
+.dual-pane-controls {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 11;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.dual-indep-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dual-anim-select {
+  max-width: 140px;
+}
+
+.dual-disk-notice {
+  position: absolute;
+  bottom: 44px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 11;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: rgba(45, 34, 14, 0.9);
+  border: 1px solid rgba(251, 191, 36, 0.5);
+  color: #fde68a;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.dual-disk-loading {
+  position: absolute;
+  inset: 0;
+  z-index: 12;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(16, 19, 27, 0.55);
+  color: #dbeafe;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+.dual-disk-error {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 13;
+  max-width: calc(100% - 32px);
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: rgba(54, 18, 22, 0.94);
+  border: 1px solid rgba(248, 113, 113, 0.55);
+  color: #fecaca;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+  font-size: 12px;
+}
+
+.dual-disk-error-text {
+  user-select: text;
+  line-height: 1.4;
+}
+
+/* Push transformToolbar & bundleHud cleanly below the Dual pane badge when Dual Mode is active */
+.viewport-container.dual-mode .dual-tool-pane .transform-toolbar {
+  top: 42px;
+}
+
+.viewport-container.dual-mode .dual-tool-pane #bundleHud {
+  top: 42px;
+}
+
+.viewport-container.dual-mode .dual-disk-pane .gl-canvas {
+  cursor: grab;
+}
+
+.viewport-container.dual-mode .dual-disk-pane .gl-canvas.dragging {
+  cursor: grabbing;
+}
+
+/* Connected Browser Windows list inside MCP Modal */
+.mcp-windows-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.mcp-window-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--bg-root);
+  border: 1px solid var(--border);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.mcp-window-row.is-self {
+  border-color: rgba(91, 140, 255, 0.55);
+  background: rgba(91, 140, 255, 0.08);
+}
+
+.mcp-win-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.mcp-win-id {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #e2e8f0;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.mcp-win-path {
+  color: #93c5fd;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mcp-win-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.mcp-win-edits {
+  color: #fbbf24;
+  font-weight: 600;
+}
+
+.mcp-win-self-tag {
+  color: #4ade80;
+  font-weight: 700;
 }

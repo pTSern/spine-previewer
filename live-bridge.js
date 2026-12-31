@@ -45,11 +45,28 @@
     return (h(c.r) + h(c.g) + h(c.b) + h(c.a)).toLowerCase();
   }
 
+  function getOrCreateTabClientId() {
+    var key = 'spine_preview_client_id';
+    try {
+      var existing = window.sessionStorage && window.sessionStorage.getItem(key);
+      if (existing) return existing;
+      var fresh = 'tab-' + Math.random().toString(36).slice(2, 8) + '-' + Date.now().toString(36);
+      if (window.sessionStorage) window.sessionStorage.setItem(key, fresh);
+      return fresh;
+    } catch (_) {
+      return 'tab-' + Math.random().toString(36).slice(2, 10) + '-' + Date.now().toString(36);
+    }
+  }
+
   function SpineLiveBridge(appBridge) {
-    this.app = appBridge; // { state, loadWorkspaceItem, hotReloadActiveBundle, setViewMode, setTransformTool, switchTab, syncDebugCheckboxes, showToast }
-    this.clientId = 'tab-' + Math.random().toString(36).slice(2, 10) + '-' + Date.now().toString(36);
+    this.app = appBridge; // { state, loadWorkspaceItem, hotReloadActiveBundle, setViewMode, openDualMode, setTransformTool, switchTab, syncDebugCheckboxes, showToast }
+    this.clientId = getOrCreateTabClientId();
+    this.windowIndex = null;
     this.connected = false;
     this.autoReload = true;
+    this.autoDualOnConflict = true;
+    this.focused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+    this.lastActiveAt = Date.now();
     this.changeSeq = 0;
     this.mcpInfo = null;
     this._es = null;
@@ -58,9 +75,50 @@
     this._toastTimer = 0;
     this._pendingExternalChange = null;
     this._reloading = false;
+    this._lastInteractionPing = 0;
 
     this._bindUi();
+    this._bindFocusTracking();
   }
+
+  SpineLiveBridge.prototype._bindFocusTracking = function () {
+    var self = this;
+    var sendFocus = function (isFocused) {
+      self.focused = !!isFocused;
+      if (isFocused) self.lastActiveAt = Date.now();
+      if (!self.connected) return;
+      fetch('/api/bridge/focus', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId: self.clientId,
+          focused: self.focused,
+          visibilityState: document.visibilityState || 'visible',
+          lastActiveAt: self.lastActiveAt
+        })
+      }).catch(function () {});
+    };
+
+    window.addEventListener('focus', function () { sendFocus(true); });
+    window.addEventListener('blur', function () { sendFocus(false); });
+    document.addEventListener('visibilitychange', function () {
+      sendFocus(document.visibilityState === 'visible' && (typeof document.hasFocus !== 'function' || document.hasFocus()));
+    });
+    var bumpActivity = function () {
+      var now = Date.now();
+      self.lastActiveAt = now;
+      if (!self.focused) {
+        self.focused = true;
+        sendFocus(true);
+        self._lastInteractionPing = now;
+      } else if (now - self._lastInteractionPing > 10000) {
+        self._lastInteractionPing = now;
+        sendFocus(true);
+      }
+    };
+    window.addEventListener('pointerdown', bumpActivity, true);
+    window.addEventListener('keydown', bumpActivity, true);
+  };
 
   SpineLiveBridge.prototype.start = function () {
     if (window.location.protocol === 'file:') return;
@@ -82,9 +140,10 @@
       self.connected = true;
       try {
         var info = JSON.parse(e.data || '{}');
-        self._updatePill('connected', info.mcpSessions || 0);
+        if (typeof info.windowIndex === 'number') self.windowIndex = info.windowIndex;
+        self._updatePill('connected', info.mcpSessions || 0, info.browserClients || 1);
       } catch (_) {
-        self._updatePill('connected', 0);
+        self._updatePill('connected', 0, 1);
       }
       self.pushStateNow();
     });
@@ -159,6 +218,24 @@
       });
     }
 
+    var chkAutoDual = $('chkMcpAutoDual');
+    if (chkAutoDual) {
+      chkAutoDual.checked = this.autoDualOnConflict;
+      chkAutoDual.addEventListener('change', function (e) {
+        self.autoDualOnConflict = !!e.target.checked;
+        var st = self.app.state;
+        if (st && st.dualViewer) st.dualViewer.autoDualOnDiskChange = self.autoDualOnConflict;
+      });
+    }
+
+    var btnMcpOpenDual = $('btnMcpOpenDual');
+    if (btnMcpOpenDual) {
+      btnMcpOpenDual.addEventListener('click', function () {
+        self.closeMcpModal();
+        if (self.app.openDualMode) self.app.openDualMode({ forceReloadDisk: true });
+      });
+    }
+
     var btnReloadNow = $('btnMcpReloadNow');
     if (btnReloadNow) {
       btnReloadNow.addEventListener('click', function () {
@@ -189,6 +266,20 @@
     }
 
     // External disk conflict banner buttons
+    var btnDiskDual = $('btnDiskConflictDual');
+    if (btnDiskDual) {
+      btnDiskDual.addEventListener('click', function () {
+        var pending = self._pendingExternalChange;
+        self._hideDiskConflictBanner();
+        if (self.app.openDualMode) {
+          self.app.openDualMode({
+            externalUpdate: true,
+            changedFile: pending && pending.relPath,
+            forceReloadDisk: true
+          });
+        }
+      });
+    }
     var btnDiskReload = $('btnDiskConflictReload');
     if (btnDiskReload) {
       btnDiskReload.addEventListener('click', function () {
@@ -204,7 +295,7 @@
     }
   };
 
-  SpineLiveBridge.prototype._updatePill = function (status, mcpSessions) {
+  SpineLiveBridge.prototype._updatePill = function (status, mcpSessions, browserClients) {
     var pill = $('btnMcpStatus');
     var dot = $('mcpStatusDot');
     var label = $('mcpStatusText');
@@ -217,7 +308,8 @@
       if (status !== 'connected') {
         label.textContent = 'Sync…';
       } else {
-        label.textContent = mcpSessions > 0 ? ('Live · MCP (' + mcpSessions + ')') : 'Live · MCP';
+        var winTag = (typeof this.windowIndex === 'number' && browserClients > 1) ? (' · W#' + this.windowIndex) : '';
+        label.textContent = (mcpSessions > 0 ? ('Live · MCP (' + mcpSessions + ')') : 'Live · MCP') + winTag;
       }
     }
   };
@@ -276,16 +368,73 @@
         if ($('mcpConfigPre')) {
           $('mcpConfigPre').textContent = JSON.stringify(info.clientConfigSnippets.antigravityOrCursor, null, 2);
         }
+        if ($('mcpThisWindow')) {
+          $('mcpThisWindow').textContent = (typeof self.windowIndex === 'number' ? ('#' + self.windowIndex + ' · ') : '') + self.clientId;
+        }
         if ($('mcpWatchedList')) {
           var watched = (info.status && info.status.watchedFiles) || [];
           $('mcpWatchedList').textContent = watched.length > 0
             ? watched.join(', ')
             : 'None (open a Workspace Spine to enable live disk hot-reload)';
         }
+        if ($('mcpWindowsList')) {
+          var wins = (info.status && info.status.windows) || [];
+          var wrap = $('mcpWindowsList');
+          wrap.innerHTML = '';
+          if (wins.length === 0) {
+            wrap.innerHTML = '<div class="muted">No connected browser windows</div>';
+          } else {
+            for (var wi = 0; wi < wins.length; wi++) {
+              var w = wins[wi];
+              var row = document.createElement('div');
+              var isSelf = w.clientId === self.clientId;
+              row.className = 'mcp-window-row' + (isSelf ? ' is-self' : '');
+              var left = document.createElement('div');
+              left.className = 'mcp-win-left';
+              var idSpan = document.createElement('span');
+              idSpan.className = 'mcp-win-id';
+              idSpan.textContent = '#' + w.windowIndex;
+              var pathSpan = document.createElement('span');
+              pathSpan.className = 'mcp-win-path';
+              pathSpan.textContent = (w.skeletonPath || w.skeletonName || 'empty') + (w.animation ? (' [' + w.animation + ']') : '');
+              pathSpan.title = w.clientId;
+              left.appendChild(idSpan);
+              left.appendChild(pathSpan);
+
+              var right = document.createElement('div');
+              right.className = 'mcp-win-right';
+              if (w.pendingChangesCount > 0) {
+                var ed = document.createElement('span');
+                ed.className = 'mcp-win-edits';
+                ed.textContent = w.pendingChangesCount + ' edit' + (w.pendingChangesCount === 1 ? '' : 's');
+                right.appendChild(ed);
+              }
+              if (w.dualMode) {
+                var dm = document.createElement('span');
+                dm.textContent = 'DUAL';
+                right.appendChild(dm);
+              }
+              if (isSelf) {
+                var sf = document.createElement('span');
+                sf.className = 'mcp-win-self-tag';
+                sf.textContent = 'THIS';
+                right.appendChild(sf);
+              } else if (w.focused) {
+                var fc = document.createElement('span');
+                fc.textContent = 'ACTIVE';
+                right.appendChild(fc);
+              }
+              row.appendChild(left);
+              row.appendChild(right);
+              wrap.appendChild(row);
+            }
+          }
+        }
         if ($('mcpToolsSummary')) {
           $('mcpToolsSummary').textContent = (info.tools || []).map(function (t) { return t.name; }).join(' · ');
         }
         if ($('chkMcpAutoReload')) $('chkMcpAutoReload').checked = self.autoReload;
+        if ($('chkMcpAutoDual')) $('chkMcpAutoDual').checked = self.autoDualOnConflict;
       })
       .catch(function () {});
     modal.classList.remove('hidden');
@@ -340,6 +489,10 @@
     var sum = exporter ? exporter.getChangesSummary() : null;
 
     return {
+      clientId: this.clientId,
+      windowIndex: this.windowIndex,
+      focused: this.focused,
+      lastActiveAt: this.lastActiveAt,
       loaded: !!(bundle && engine && engine.skeleton),
       skeleton: bundle ? {
         id: bundle.id,
@@ -368,8 +521,12 @@
         available: st ? (st.skins || []).slice() : []
       },
       animationsCount: st && st.animations ? st.animations.length : 0,
+      modifiedAnimations: (engine && typeof engine.getModifiedAnimationNames === 'function')
+        ? engine.getModifiedAnimationNames()
+        : [],
       selectedNode: engine ? engine.selectedNode : null,
       viewMode: st ? st.viewMode : 'animation',
+      dualMode: st && st.dualViewer ? st.dualViewer.getSnapshot() : null,
       transformTool: st ? st.transformTool : 'select',
       dopeSheetOpen: !!(st && st.dopeSheet && st.dopeSheet.isOpen),
       autoKey: !!(st && st.dopeSheet && st.dopeSheet.autoKey),
@@ -387,16 +544,20 @@
         drawClipping: !!engine.options.drawClipping
       } : null,
       pendingChangesCount: sum ? sum.totalChanges : 0,
-      autoReload: this.autoReload
+      autoReload: this.autoReload,
+      autoDualOnConflict: this.autoDualOnConflict
     };
   };
 
   SpineLiveBridge.prototype.pushStateNow = function () {
     if (!this.connected) return;
+    var self = this;
     var st = this.app.state;
     var exporter = st && st.exporter;
     var body = {
       clientId: this.clientId,
+      focused: this.focused,
+      lastActiveAt: this.lastActiveAt,
       session: this.buildSessionSnapshot(),
       watchedFiles: this._collectWatchedFiles(),
       changesSummary: exporter ? exporter.getChangesSummary() : null,
@@ -406,7 +567,52 @@
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
+    }).then(function (r) { return r.ok ? r.json() : null; }).then(function (res) {
+      if (res && typeof res.browserClients === 'number') {
+        self._updatePill('connected', res.mcpSessions || 0, res.browserClients);
+      }
     }).catch(function () {});
+  };
+
+  SpineLiveBridge.prototype.saveToolToDisk = function () {
+    var self = this;
+    var st = this.app.state;
+    var bundle = st && st.activeBundle;
+    var exporter = st && st.exporter;
+    if (!bundle || !bundle._workspaceItem || bundle.skeletonType !== 'json' || !exporter) {
+      return Promise.reject(new Error('Direct disk save requires a Workspace Spine .json loaded via server.js.'));
+    }
+    var detailed = exporter.getDetailedChangesForAI({
+      includePatchedJson: true,
+      includeAnimationJson: false,
+      patchMode: 'overrides',
+      applyAnimEdits: true,
+      syncOverridesToAnimations: true
+    });
+    if (!detailed || !detailed.patchedSkeletonJson) {
+      return Promise.reject(new Error('Could not build patched skeleton JSON.'));
+    }
+    return fetch('/api/bridge/save-to-disk', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        clientId: this.clientId,
+        targetPath: bundle._workspaceItem.relPath,
+        patchedSkeletonJson: detailed.patchedSkeletonJson,
+        backup: true
+      })
+    }).then(function (r) {
+      return r.json().then(function (data) {
+        if (!r.ok || !data.applied) {
+          throw new Error((data && data.error) || ('HTTP ' + r.status));
+        }
+        self._hideDiskConflictBanner();
+        return self._triggerHotReload({ clearOverrides: true, reason: 'ui-save-to-disk', changedFile: bundle._workspaceItem.relPath }).then(function () {
+          self.showLiveToast('✓ Saved Tool edits → Disk (.bak created)');
+          return data;
+        });
+      });
+    });
   };
 
   SpineLiveBridge.prototype._onDiskFileChanged = function (data) {
@@ -419,20 +625,55 @@
     var st = this.app.state;
     var sum = st && st.exporter ? st.exporter.getChangesSummary() : null;
     var pending = sum ? sum.totalChanges : 0;
+    var shortFile = String(data.relPath || 'file').split('/').pop();
 
-    if (data.source === 'mcp-apply') {
+    var isSelfOriginSave = (data.source === 'mcp-apply' || data.source === 'ui-save-to-disk') &&
+      (!data.originClientId || data.originClientId === this.clientId);
+    if (isSelfOriginSave) {
+      // If we just reloaded via saveToolToDisk() or mcp reloadFromDisk command within 1.5s, skip duplicate reload
+      if (this._lastDirectReloadAt && (Date.now() - this._lastDirectReloadAt) < 1500) {
+        return;
+      }
       this._hideDiskConflictBanner();
-      this._triggerHotReload({ clearOverrides: true, reason: 'mcp-apply', changedFile: data.relPath });
+      this._triggerHotReload({ clearOverrides: true, reason: data.source, changedFile: data.relPath });
       return;
     }
 
-    if (!this.autoReload) {
+    // Always notify Dual Viewer so its Disk pane reflects the latest disk file
+    if (st && st.dualViewer) {
+      st.dualViewer.onDiskFileChanged(data);
+    }
+
+    // If Dual Mode is ALREADY active, keep Tool edits intact and let the Disk pane show the fresh file!
+    if (st && st.dualViewer && st.dualViewer.active) {
       this._pendingExternalChange = data;
+      this._hideDiskConflictBanner();
+      this._pulsePill('disk-dual');
+      this.showLiveToast('⚡ Disk updated (' + shortFile + ') — Dual Disk pane refreshed');
+      this.scheduleStatePush();
+      return;
+    }
+
+    // If user has edits in the Tool and an external AI/process modified disk -> auto-spawn Dual Mode!
+    if (pending > 0) {
+      this._pendingExternalChange = data;
+      if (this.autoDualOnConflict && this.app.openDualMode) {
+        this._hideDiskConflictBanner();
+        this.app.openDualMode({
+          externalUpdate: true,
+          changedFile: data.relPath,
+          forceReloadDisk: true
+        });
+        this._pulsePill('dual-spawn');
+        this.showLiveToast('⚡ Disk updated (' + shortFile + ') — Dual Compare spawned');
+        this.scheduleStatePush();
+        return;
+      }
       this._showDiskConflictBanner(data.relPath, pending);
       return;
     }
 
-    if (pending > 0) {
+    if (!this.autoReload) {
       this._pendingExternalChange = data;
       this._showDiskConflictBanner(data.relPath, pending);
       return;
@@ -449,6 +690,7 @@
       return Promise.resolve({ reloaded: false, reason: 'Not a workspace Spine bundle' });
     }
     this._reloading = true;
+    this._lastDirectReloadAt = Date.now();
     return this.app.hotReloadActiveBundle(opts || {}).then(function (res) {
       self._reloading = false;
       var shortFile = opts && opts.changedFile ? String(opts.changedFile).split('/').pop() : st.activeBundle.skeletonName;
@@ -733,6 +975,13 @@
 
     return chain.then(function () {
       if (p.viewMode) self.app.setViewMode(p.viewMode);
+      if (p.dualOptions && typeof p.dualOptions === 'object' && st.dualViewer) {
+        if (p.dualOptions.layout) st.dualViewer.setLayout(p.dualOptions.layout);
+        if (typeof p.dualOptions.swapped === 'boolean') st.dualViewer.setSwapped(p.dualOptions.swapped);
+        if (typeof p.dualOptions.syncCamera === 'boolean') st.dualViewer.setSyncCamera(p.dualOptions.syncCamera);
+        if (typeof p.dualOptions.syncPlayback === 'boolean') st.dualViewer.setSyncPlayback(p.dualOptions.syncPlayback);
+        if (p.dualOptions.reloadDisk) st.dualViewer.reloadDiskFromSource({ manual: true });
+      }
       if (p.transformTool) self.app.setTransformTool(p.transformTool);
       if (typeof p.openDopeSheet === 'boolean' && st.dopeSheet) {
         st.dopeSheet.toggle(p.openDopeSheet);
@@ -785,6 +1034,7 @@
           for (var dk in dbgMap) {
             if (typeof p.debug[dk] === 'boolean') {
               engine.setOption(dk, p.debug[dk]);
+              if (st.dualViewer) st.dualViewer.onToolOptionChanged(dk, p.debug[dk]);
               var cb = $(dbgMap[dk]);
               if (cb) cb.checked = p.debug[dk];
             }
@@ -1023,31 +1273,52 @@
   };
 
   SpineLiveBridge.prototype._cmdCaptureViewport = function (p) {
-    var self = this;
     var st = this.app.state;
     var engine = st.engine;
     if (!engine || !engine.skeleton) {
       throw new Error('No Spine skeleton loaded in browser viewer.');
     }
 
+    var target = p.target || 'auto'; // 'auto' | 'tool' | 'disk' | 'dual'
+    var wantDual = target === 'dual' || (target === 'auto' && st.viewMode === 'dual');
+    var desiredViewMode = (target === 'dual' || target === 'disk')
+      ? 'dual'
+      : (st.viewMode === 'dual' ? 'dual' : 'animation');
+
     var preApply = Promise.resolve();
-    if (p.animation || typeof p.time === 'number' || typeof p.frame === 'number' || p.skins || p.debug) {
+    if (p.animation || typeof p.time === 'number' || typeof p.frame === 'number' || p.skins || p.debug ||
+        (desiredViewMode !== st.viewMode)) {
       preApply = this._cmdControlViewer({
         animation: p.animation,
         time: p.time,
         frame: p.frame,
         skins: p.skins,
         debug: p.debug,
-        viewMode: 'animation'
+        viewMode: desiredViewMode
       });
     }
 
     return preApply.then(function () {
+      // If capturing disk or dual and disk pane isn't loaded yet, load it first
+      var ensureDisk = Promise.resolve();
+      if ((wantDual || target === 'disk') && st.dualViewer && (!st.dualViewer.diskEngine || !st.dualViewer.diskEngine.skeleton)) {
+        ensureDisk = st.dualViewer.reloadDiskFromSource({ manual: false });
+      }
+      return ensureDisk;
+    }).then(function () {
       return new Promise(function (resolve) {
         requestAnimationFrame(function () {
-          var dataUrl = engine.capturePngDataUrl();
+          var dataUrl;
+          var capTarget = wantDual ? 'dual' : (target === 'disk' ? 'disk' : 'tool');
+          if ((capTarget === 'dual' || capTarget === 'disk') && st.dualViewer) {
+            dataUrl = st.dualViewer.captureCompositePngDataUrl(capTarget);
+          } else {
+            dataUrl = engine.capturePngDataUrl();
+          }
           var base64 = dataUrl.split(',')[1] || '';
           resolve({
+            clientId: st.liveBridge ? st.liveBridge.clientId : null,
+            target: capTarget,
             width: engine.canvas ? engine.canvas.width : 0,
             height: engine.canvas ? engine.canvas.height : 0,
             animation: engine.currentAnimation || null,

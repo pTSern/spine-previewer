@@ -221,19 +221,46 @@
     this.selectedSkins = [];
     this.currentTime = 0;
     this.duration = 0;
+    this.renderEnabled = !(this.callbacks && this.callbacks.startPaused);
+    this.externalClockSync = false;
+    this.externalBounds = null;
     this._rafId = 0;
     this._lastFrameTime = 0;
     this._lastTimeNotify = 0;
     this._disposed = false;
 
     this._renderBound = this._renderLoop.bind(this);
-    this._startLoop();
+    if (this.renderEnabled) {
+      this._startLoop();
+    }
   }
 
   SpinePreviewEngine.prototype._startLoop = function () {
+    if (this._disposed || !this.renderEnabled) return;
     if (this._rafId) cancelAnimationFrame(this._rafId);
     this._lastFrameTime = performance.now() / 1000;
     this._rafId = requestAnimationFrame(this._renderBound);
+  };
+
+  SpinePreviewEngine.prototype.setRenderEnabled = function (enabled) {
+    var next = !!enabled;
+    if (this.renderEnabled === next) return;
+    this.renderEnabled = next;
+    if (!next) {
+      if (this._rafId) {
+        cancelAnimationFrame(this._rafId);
+        this._rafId = 0;
+      }
+    } else if (!this._disposed) {
+      this._startLoop();
+    }
+  };
+
+  SpinePreviewEngine.prototype.setExternalBounds = function (bounds) {
+    this.externalBounds = bounds ? {
+      offset: { x: bounds.offset.x, y: bounds.offset.y },
+      size: { x: bounds.size.x, y: bounds.size.y }
+    } : null;
   };
 
   SpinePreviewEngine.prototype._resetGLState = function () {
@@ -864,11 +891,12 @@
 
     if (!this.mvp) return { worldScale: 1, x: 0, y: 0, width: cssW, height: cssH };
 
-    var centerX = (this.bounds.offset.x + this.bounds.size.x / 2) || 0;
-    var centerY = (this.bounds.offset.y + this.bounds.size.y / 2) || 0;
+    var activeBounds = this.externalBounds || this.bounds;
+    var centerX = (activeBounds.offset.x + activeBounds.size.x / 2) || 0;
+    var centerY = (activeBounds.offset.y + activeBounds.size.y / 2) || 0;
 
-    var ratioX = this.bounds.size.x / cssW;
-    var ratioY = this.bounds.size.y / cssH;
+    var ratioX = activeBounds.size.x / cssW;
+    var ratioY = activeBounds.size.y / cssH;
     var baseScale = Math.max(ratioX, ratioY) * 1.25;
     if (!isFinite(baseScale) || baseScale <= 0) baseScale = 1;
     this.baseWorldScale = baseScale;
@@ -947,6 +975,10 @@
   };
 
   SpinePreviewEngine.prototype._renderFrame = function (delta) {
+    if (this.callbacks && typeof this.callbacks.onBeforeRender === 'function') {
+      this.callbacks.onBeforeRender(delta);
+    }
+
     var view = this._resizeAndUpdateMvp();
     this._lastView = view;
     this._drawBackground();
@@ -961,7 +993,7 @@
       this._drawOriginGrid(view);
     }
 
-    if (this.playing && delta > 0) {
+    if (!this.externalClockSync && this.playing && delta > 0) {
       this._syncBoneSetupOverridesToData();
       this.animationState.update(delta);
       this.skeleton.setToSetupPose();
@@ -1044,7 +1076,10 @@
   };
 
   SpinePreviewEngine.prototype._renderLoop = function () {
-    if (this._disposed) return;
+    if (this._disposed || !this.renderEnabled) {
+      this._rafId = 0;
+      return;
+    }
     var now = performance.now() / 1000;
     var delta = Math.min(0.1, Math.max(0, now - this._lastFrameTime));
     this._lastFrameTime = now;
@@ -1059,7 +1094,11 @@
       }
     }
 
-    this._rafId = requestAnimationFrame(this._renderBound);
+    if (!this._disposed && this.renderEnabled) {
+      this._rafId = requestAnimationFrame(this._renderBound);
+    } else {
+      this._rafId = 0;
+    }
   };
 
   SpinePreviewEngine.prototype.destroy = function () {

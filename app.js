@@ -10,20 +10,23 @@
   var InspectorClass = global.SpineNodeInspector;
   var DopeSheetClass = global.SpineDopeSheet;
   var AtlasViewerClass = global.SpineAtlasViewer;
+  var DualViewerClass = global.SpineDualViewer;
   var ExporterClass = global.SpineExporter;
   var LiveBridgeClass = global.SpineLiveBridge;
 
   // DOM helpers
   function $(id) { return document.getElementById(id); }
+  function isAnimView(mode) { return mode === 'animation' || mode === 'dual'; }
 
   var state = {
     engine: null,
     inspector: null,
     dopeSheet: null,
     atlasViewer: null,
+    dualViewer: null,
     exporter: null,
     liveBridge: null,
-    viewMode: 'animation', // 'animation' | 'atlas' | 'bake'
+    viewMode: 'animation', // 'animation' | 'dual' | 'atlas' | 'bake'
     transformTool: 'select', // 'select' | 'translate' | 'rotate' | 'scale' | 'shear' | 'mesh'
     treeVisible: true,
     stagedEntries: [],
@@ -79,6 +82,7 @@
         },
         onChangesUpdate: function () {
           if (state.exporter) state.exporter.updateTopbarBadge();
+          if (state.dualViewer) state.dualViewer.refreshUi();
           if (state.liveBridge) state.liveBridge.notifyChangesUpdated();
         },
         onError: function (err) {
@@ -170,7 +174,7 @@
     if (DopeSheetClass) {
       state.dopeSheet = new DopeSheetClass(state.engine, {
         onToggle: function (opened) {
-          if (opened && state.viewMode !== 'animation') {
+          if (opened && !isAnimView(state.viewMode)) {
             setViewMode('animation');
           }
         },
@@ -225,12 +229,52 @@
       state.exporter = new ExporterClass(state.engine, state.atlasViewer);
     }
 
+    if (DualViewerClass) {
+      state.dualViewer = new DualViewerClass(state.engine, {
+        getState: function () { return state; },
+        getRuntimeOverride: function () { return state.runtimeOverride; },
+        onRequestHotReloadTool: function () {
+          return hotReloadActiveBundle({ clearOverrides: true, reason: 'dual-use-disk' });
+        },
+        onRequestSaveToolToDisk: function () {
+          return state.liveBridge ? state.liveBridge.saveToolToDisk() : Promise.resolve({ applied: false });
+        },
+        onRequestExitDual: function () {
+          setViewMode('animation');
+        },
+        onRequestOpenDual: function (opts) {
+          setViewMode('dual', opts);
+        },
+        onLoadBundleIntoTool: function (bundle) {
+          return loadBundle(bundle, { syncedWithDisk: true });
+        },
+        onAfterToolReset: function () {
+          if (state.inspector) {
+            state.inspector.renderTree();
+            state.inspector.renderProperties();
+          }
+          if (state.dopeSheet) state.dopeSheet.refreshFromEngine(false);
+          if (state.exporter) state.exporter.updateTopbarBadge();
+          if (state.liveBridge) state.liveBridge.notifyChangesUpdated();
+        },
+        onNotifyStateChange: function () {
+          if (state.liveBridge) state.liveBridge.scheduleStatePush();
+        },
+        onToast: function (msg) {
+          if (state.liveBridge) state.liveBridge.showLiveToast(msg);
+        }
+      });
+    }
+
     if (LiveBridgeClass) {
       state.liveBridge = new LiveBridgeClass({
         state: state,
         loadWorkspaceItem: loadWorkspaceItem,
         hotReloadActiveBundle: hotReloadActiveBundle,
         setViewMode: setViewMode,
+        openDualMode: function (opts) {
+          setViewMode('dual', opts);
+        },
         setTransformTool: setTransformTool,
         switchTab: switchTab,
         setSpeed: setSpeed,
@@ -307,10 +351,13 @@
     $('btnScreenshot').addEventListener('click', function () {
       if (!state.activeBundle || !state.engine) return;
       try {
-        var url = state.engine.capturePngDataUrl();
+        var isDual = state.viewMode === 'dual' && state.dualViewer;
+        var url = isDual
+          ? state.dualViewer.captureCompositePngDataUrl('dual')
+          : state.engine.capturePngDataUrl();
         var a = document.createElement('a');
         var anim = state.engine.currentAnimation || 'pose';
-        a.download = state.activeBundle.name + '_' + anim + '.png';
+        a.download = state.activeBundle.name + '_' + anim + (isDual ? '_dual' : '') + '.png';
         a.href = url;
         a.click();
       } catch (err) {
@@ -357,8 +404,8 @@
     }
   }
 
-  function setViewMode(mode) {
-    if (mode !== 'animation' && mode !== 'atlas' && mode !== 'bake') return;
+  function setViewMode(mode, opts) {
+    if (mode !== 'animation' && mode !== 'dual' && mode !== 'atlas' && mode !== 'bake') return;
     state.viewMode = mode;
 
     var btns = document.querySelectorAll('.mode-btn');
@@ -366,16 +413,23 @@
       btns[i].classList.toggle('active', btns[i].getAttribute('data-mode') === mode);
     }
 
-    $('viewAnimation').classList.toggle('active', mode === 'animation');
+    $('viewAnimation').classList.toggle('active', isAnimView(mode));
     $('viewAtlas').classList.toggle('active', mode === 'atlas');
     $('viewBake').classList.toggle('active', mode === 'bake');
 
+    if (state.dualViewer) {
+      state.dualViewer.setActive(mode === 'dual', opts || {});
+    }
+
     if (state.atlasViewer) {
-      state.atlasViewer.setViewActive(mode);
+      state.atlasViewer.setViewActive(mode === 'dual' ? 'animation' : mode);
     }
 
     if (mode === 'atlas' && state.atlasViewer) {
       requestAnimationFrame(function () { state.atlasViewer.fitAtlas(); });
+    }
+    if (state.liveBridge) {
+      state.liveBridge.scheduleStatePush();
     }
   }
 
@@ -634,7 +688,7 @@
       for (var j = 0; j < _iconCollapseBars.length; j++) {
         ro.observe(_iconCollapseBars[j]);
       }
-      var vp = $('viewportContainer');
+      var vp = $('toolViewportPane') || $('viewportContainer');
       if (vp) ro.observe(vp);
     }
 
@@ -955,6 +1009,9 @@
       if (state.atlasViewer) {
         state.atlasViewer.onSkeletonLoaded();
       }
+      if (state.dualViewer) {
+        state.dualViewer.onToolSkeletonLoaded(bundle, { syncedWithDisk: !!(loadOpts && loadOpts.syncedWithDisk) });
+      }
       if (state.exporter) {
         state.exporter.updateTopbarBadge();
       }
@@ -1003,7 +1060,7 @@
     };
     return Loader.fetchWorkspaceBundle(b._workspaceItem, true).then(function (freshBundle) {
       state.bundles = [freshBundle];
-      return loadBundle(freshBundle, { preserveState: preserveState, rethrow: true }).then(function () {
+      return loadBundle(freshBundle, { preserveState: preserveState, rethrow: true, syncedWithDisk: true }).then(function () {
         return {
           reloaded: true,
           skeleton: freshBundle.name,
@@ -1052,6 +1109,7 @@
     if (state.inspector) state.inspector.reset();
     if (state.dopeSheet) state.dopeSheet.reset();
     if (state.atlasViewer) state.atlasViewer.reset();
+    if (state.dualViewer) state.dualViewer.reset();
     if (state.exporter) state.exporter.updateTopbarBadge();
     if (state.liveBridge) state.liveBridge.pushStateNow();
     clearEventsLog();
@@ -1331,6 +1389,7 @@
 
     $('btnResetCamera').addEventListener('click', function () {
       if (state.engine) state.engine.resetCamera();
+      if (state.dualViewer && state.dualViewer.active) state.dualViewer.syncCameraFromTool();
     });
 
     // Background swatches
@@ -1341,9 +1400,14 @@
         setActiveSwatch(this);
         if (val === 'checker') {
           state.engine.setOption('bgMode', 'checker');
+          if (state.dualViewer) state.dualViewer.onToolOptionChanged('bgMode', 'checker');
         } else {
           state.engine.setOption('bgMode', 'solid');
           state.engine.setOption('bgColor', val);
+          if (state.dualViewer) {
+            state.dualViewer.onToolOptionChanged('bgMode', 'solid');
+            state.dualViewer.onToolOptionChanged('bgColor', val);
+          }
           $('bgColorPicker').value = val;
         }
       });
@@ -1353,6 +1417,10 @@
       setActiveSwatch(this.parentElement);
       state.engine.setOption('bgMode', 'solid');
       state.engine.setOption('bgColor', e.target.value);
+      if (state.dualViewer) {
+        state.dualViewer.onToolOptionChanged('bgMode', 'solid');
+        state.dualViewer.onToolOptionChanged('bgColor', e.target.value);
+      }
     });
   }
 
@@ -1367,6 +1435,7 @@
     $('panReadout').textContent = '(' + Math.round(panX) + ', ' + Math.round(-panY) + ')';
     $('inputViewScale').value = String(Math.round(scale * 100) / 100);
     $('sliderViewScale').value = String(Math.min(5, Math.max(0.1, scale)));
+    if (state.dualViewer) state.dualViewer.onToolCameraChange();
   }
 
   // =========================================================================
@@ -1389,6 +1458,7 @@
     $('btnLoopToggle').addEventListener('click', function () {
       var next = !state.engine.options.loop;
       state.engine.setOption('loop', next);
+      if (state.dualViewer) state.dualViewer.onToolOptionChanged('loop', next);
       this.classList.toggle('active', next);
     });
 
@@ -1462,6 +1532,7 @@
   function setSpeed(val) {
     var clamped = Math.max(0, Math.min(10, parseFloat(val) || 0));
     state.engine.setOption('timeScale', clamped);
+    if (state.dualViewer) state.dualViewer.onToolOptionChanged('timeScale', clamped);
     $('inputTimeScale').value = String(clamped);
     $('sliderTimeScale').value = String(Math.min(3, clamped));
     var pills = document.querySelectorAll('.speed-pill');
@@ -1495,11 +1566,13 @@
       var v = parseFloat(e.target.value) || 0;
       $('inputDefaultMix').value = String(v);
       state.engine.setOption('defaultMix', v);
+      if (state.dualViewer) state.dualViewer.onToolOptionChanged('defaultMix', v);
     });
     $('inputDefaultMix').addEventListener('change', function (e) {
       var v = Math.max(0, Math.min(2, parseFloat(e.target.value) || 0));
       $('sliderDefaultMix').value = String(Math.min(1, v));
       state.engine.setOption('defaultMix', v);
+      if (state.dualViewer) state.dualViewer.onToolOptionChanged('defaultMix', v);
     });
 
     // Checkboxes
@@ -1518,7 +1591,9 @@
 
   function bindCheckbox(id, optionKey) {
     $(id).addEventListener('change', function (e) {
-      state.engine.setOption(optionKey, !!e.target.checked);
+      var checked = !!e.target.checked;
+      state.engine.setOption(optionKey, checked);
+      if (state.dualViewer) state.dualViewer.onToolOptionChanged(optionKey, checked);
     });
   }
 
@@ -1787,6 +1862,7 @@
       if (e.key === '1') { setViewMode('animation'); return; }
       if (e.key === '2') { setViewMode('atlas'); return; }
       if (e.key === '3') { setViewMode('bake'); return; }
+      if (e.key === '4') { setViewMode(state.viewMode === 'dual' ? 'animation' : 'dual'); return; }
       if (e.key === 't' || e.key === 'T') { toggleTreeDock(); return; }
       if (e.key === 'd' || e.key === 'D') {
         if (state.dopeSheet) state.dopeSheet.toggle();
@@ -1795,7 +1871,7 @@
 
       if (!state.activeBundle) return;
 
-      if ((e.key === 'k' || e.key === 'K') && state.viewMode === 'animation' && state.dopeSheet) {
+      if ((e.key === 'k' || e.key === 'K') && isAnimView(state.viewMode) && state.dopeSheet) {
         state.dopeSheet.keyOverridesOrSelectionNow();
         return;
       }
@@ -1805,8 +1881,8 @@
         return;
       }
 
-      // Cocos-style Transform Mode hotkeys (Animation View)
-      if (state.viewMode === 'animation') {
+      // Cocos-style Transform Mode hotkeys (Animation & Dual Views)
+      if (isAnimView(state.viewMode)) {
         if (e.key === 'q' || e.key === 'Q') { setTransformTool('select'); return; }
         if (e.key === 'w' || e.key === 'W') { setTransformTool('translate'); return; }
         if (e.key === 'e' || e.key === 'E') { setTransformTool('rotate'); return; }
@@ -1833,15 +1909,20 @@
       } else if (e.key === 'r' || e.key === 'R') {
         if (state.viewMode === 'atlas' && state.atlasViewer) state.atlasViewer.fitAtlas();
         else if (state.viewMode === 'bake' && state.atlasViewer) state.atlasViewer._fitSheetViewport();
-        else state.engine.resetCamera();
+        else {
+          state.engine.resetCamera();
+          if (state.dualViewer && state.dualViewer.active) state.dualViewer.syncCameraFromTool();
+        }
       } else if (e.key === 'b' || e.key === 'B') {
         var cb = $('chkBones');
         cb.checked = !cb.checked;
         state.engine.setOption('drawBones', cb.checked);
+        if (state.dualViewer) state.dualViewer.onToolOptionChanged('drawBones', cb.checked);
       } else if (e.key === 'm' || e.key === 'M') {
         var cm = $('chkMesh');
         cm.checked = !cm.checked;
         state.engine.setOption('drawMeshTriangles', cm.checked);
+        if (state.dualViewer) state.dualViewer.onToolOptionChanged('drawMeshTriangles', cm.checked);
       }
     });
   }

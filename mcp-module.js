@@ -25,16 +25,17 @@ const SERVER_INFO = {
 const CODE_MODE_API_DOC = [
   '// Available global `spine` object inside code_mode (all methods return Promises unless noted):',
   'await spine.listSpines(filter?)                    // -> workspace Spine bundles',
-  'await spine.getState()                             // -> live browser session state & watched files',
-  'await spine.inspectSkeleton(opts?)                 // { path?, sections?: [...], filter?, limit?, includeLivePose? }',
-  'await spine.inspectAnimation(animation, opts?)     // { path?, filter?, includeKeys?: true }',
-  'await spine.getUserChanges(opts?)                  // { includePatchedJson?, includeAnimationJson?, patchMode?, applyHiddenSlots? }',
-  'await spine.applyUserChanges(opts?)                // { targetPath?, patchMode?, applyHiddenSlots?, applyAnimEdits?, backup?: true, dryRun? }',
-  'await spine.control(opts)                          // { loadSpine?, animation?, time?, frame?, playing?, loop?, timeScale?, skins?, selectNode?, viewMode?, transformTool?, openDopeSheet?, camera?, debug?, reload? }',
-  'await spine.quickEdit(opts)                        // { bones?: [...], slots?: [...], drawOrder?: {...}, keyframes?: [...], resetAll? }',
-  'await spine.captureViewport(opts?)                 // { animation?, time?, frame?, skins?, debug?, savePath?, returnBase64? }',
+  'await spine.listWindows()                          // -> all connected browser windows (#1, #2, ...) with clientId, path, animation, edits',
+  'await spine.getState(opts?)                        // { clientId?, path?, animation? } -> live session state + all connected windows',
+  'await spine.inspectSkeleton(opts?)                 // { clientId?, path?, source?, sections?: [...], filter?, limit?, includeLivePose? }',
+  'await spine.inspectAnimation(animation, opts?)     // { clientId?, path?, source?, filter?, includeKeys?: true }',
+  'await spine.getUserChanges(opts?)                  // { clientId?, path?, animation?, allWindows?, includePatchedJson?, includeAnimationJson?, patchMode?, applyHiddenSlots? }',
+  'await spine.applyUserChanges(opts?)                // { clientId?, path?, targetPath?, animation?, patchMode?, applyHiddenSlots?, applyAnimEdits?, backup?: true, dryRun? }',
+  'await spine.control(opts)                          // { clientId?, path?, loadSpine?, animation?, time?, frame?, playing?, loop?, timeScale?, skins?, selectNode?, viewMode?: "animation"|"dual"|"atlas"|"bake", dualOptions?, transformTool?, openDopeSheet?, camera?, debug?, reload? }',
+  'await spine.quickEdit(opts)                        // { clientId?, path?, animation?, bones?: [...], slots?: [...], drawOrder?: {...}, keyframes?: [...], resetAll? }',
+  'await spine.captureViewport(opts?)                 // { clientId?, path?, target?: "auto"|"tool"|"disk"|"dual", animation?, time?, frame?, skins?, debug?, savePath?, returnBase64? }',
   'spine.readJson(relPath)                            // sync read JSON inside workspace',
-  'spine.writeJson(relPath, data, { backup?: true })  // sync atomic write JSON inside workspace (auto-triggers live reload)',
+  'spine.writeJson(relPath, data, { backup?: true })  // sync atomic write JSON inside workspace (auto-triggers live reload / Dual Mode)',
   'spine.readText(relPath)                            // sync read UTF-8 text inside workspace',
   'spine.workspaceRoot                                // absolute workspace root path'
 ].join('\n');
@@ -42,11 +43,11 @@ const CODE_MODE_API_DOC = [
 const SERVER_INSTRUCTIONS = [
   'You are connected to the live Spine Preview editor & tracker (server.js).',
   'Core workflows:',
-  '1. Track Spine assets: use list_workspace_spines, get_session_state, inspect_skeleton, inspect_animation, or capture_viewport.',
-  '2. Edit files with YOUR OWN tools (e.g. spine-studio, scripts, text edits): the built-in file watcher automatically hot-reloads the live browser preview while preserving camera, animation, skin, and time!',
-  '3. See what the user modified in the visual editor: call get_user_changes to retrieve exact bone/slot/mesh/drawOrder/animation diffs (and optionally patchedSkeletonJson), then either apply them with your own method or call apply_user_changes.',
-  '4. For quick live previews/tweaks in the editor without touching disk yet, use control_viewer or quick_edit.',
-  '5. For multi-step inspection, filtering, or batch operations in ONE call, use code_mode with the injected async `spine` API.'
+  '1. Track Spine assets: use list_workspace_spines, get_session_state (also lists ALL connected browser windows!), inspect_skeleton, inspect_animation, or capture_viewport.',
+  '2. Multi-Window Support (10+ open tabs/windows): Every browser window has a distinct `clientId` and short `#N` window tag. Always inspect `windows[]` from `get_session_state` when multiple windows are open, then pass `clientId` (or `path` + `animation` when multiple tabs edit different animations of the same file) to target the exact window unambiguously. Use `get_user_changes({ allWindows: true })` to inspect edits across all windows in one call.',
+  '3. Dual Compare Mode (Disk vs Editing Tool): When you edit disk files with YOUR OWN tools while a user has unsaved edits in the browser, Spine Preview automatically spawns Dual Screen Mode showing the fresh Disk version alongside the user\'s Editing Tool version. You can also switch any window to Dual Mode via `control_viewer({ viewMode: "dual" })` and screenshot both screens via `capture_viewport({ target: "dual" })`.',
+  '4. See what the user modified in the visual editor: call get_user_changes to retrieve exact bone/slot/mesh/drawOrder/animation diffs (and optionally patchedSkeletonJson), then either apply them with your own method or call apply_user_changes.',
+  '5. For multi-step inspection, filtering, or batch operations across windows in ONE call, use code_mode with the injected async `spine` API.'
 ].join('\n');
 
 function isInsideDir(targetPath, rootDir) {
@@ -142,12 +143,14 @@ function createMcpModule(config) {
   const getPort = config.getPort || (() => 4177);
 
   // =========================================================================
-  // Browser Live Bridge State
+  // Browser Live Bridge State (Multi-Window Aware)
   // =========================================================================
 
-  /** @type {Map<string, { clientId: string, res: any, connectedAt: number, lastSeen: number, state: any, watchedFiles: string[] }>} */
+  /** @type {Map<string, { clientId: string, windowIndex: number, res: any, connectedAt: number, lastSeen: number, focused: boolean, lastActiveAt: number, state: any, watchedFiles: string[], changesSummary: any, changeSeq: number }>} */
   const browserClients = new Map();
   let activeClientId = null;
+  let nextWindowIndex = 1;
+  const knownWindowIndices = new Map(); // clientId -> stable windowIndex across brief reconnects
 
   /** @type {Map<string, { resolve: Function, reject: Function, timer: any, clientId: string }>} */
   const pendingReplies = new Map();
@@ -156,6 +159,189 @@ function createMcpModule(config) {
   let lastSessionSnapshot = null;
   let lastChangesSummary = null;
   let lastChangeSeq = 0;
+
+  function normRel(p) {
+    return String(p || '').replace(/\\/g, '/').trim().toLowerCase();
+  }
+
+  function getLiveBrowserClients() {
+    const out = [];
+    for (const [cid, c] of browserClients.entries()) {
+      if (!c || !c.res || c.res.writableEnded) {
+        browserClients.delete(cid);
+        if (activeClientId === cid) activeClientId = null;
+        continue;
+      }
+      out.push(c);
+    }
+    out.sort((a, b) => {
+      if (!!a.focused !== !!b.focused) return a.focused ? -1 : 1;
+      const aAct = a.lastActiveAt || a.lastSeen || 0;
+      const bAct = b.lastActiveAt || b.lastSeen || 0;
+      if (aAct !== bAct) return bAct - aAct;
+      return a.windowIndex - b.windowIndex;
+    });
+    return out;
+  }
+
+  function summarizeClient(c) {
+    const st = c.state || {};
+    const sk = st.skeleton || null;
+    const pb = st.playback || null;
+    const pendingCount = typeof st.pendingChangesCount === 'number'
+      ? st.pendingChangesCount
+      : (c.changesSummary && typeof c.changesSummary.totalChanges === 'number' ? c.changesSummary.totalChanges : 0);
+    return {
+      clientId: c.clientId,
+      windowIndex: c.windowIndex,
+      windowTag: '#' + c.windowIndex,
+      focused: !!c.focused,
+      lastActiveAt: c.lastActiveAt || c.lastSeen,
+      loaded: !!st.loaded,
+      skeletonPath: sk ? (sk.relPath || null) : null,
+      skeletonName: sk ? (sk.name || null) : null,
+      skeletonFile: sk ? (sk.skeletonName || null) : null,
+      animation: pb ? (pb.animation || null) : null,
+      modifiedAnimations: Array.isArray(st.modifiedAnimations) ? st.modifiedAnimations : [],
+      pendingChangesCount: pendingCount,
+      viewMode: st.viewMode || 'animation',
+      dualMode: !!(st.dualMode && st.dualMode.active)
+    };
+  }
+
+  function clientMatchesPath(c, pathQuery) {
+    if (!pathQuery) return true;
+    const q = normRel(pathQuery);
+    if (!q) return true;
+    const st = c.state || {};
+    const sk = st.skeleton || {};
+    const rel = normRel(sk.relPath);
+    const name = normRel(sk.name);
+    const file = normRel(sk.skeletonName);
+    if (rel && (rel === q || rel.endsWith('/' + q))) return true;
+    if (file && file === q) return true;
+    if (name && name === q) return true;
+    // Also check watched files list
+    if (Array.isArray(c.watchedFiles)) {
+      for (const wf of c.watchedFiles) {
+        const w = normRel(wf);
+        if (w === q || w.endsWith('/' + q)) return true;
+      }
+    }
+    return false;
+  }
+
+  function clientMatchesAnimation(c, animQuery) {
+    if (!animQuery) return true;
+    const q = String(animQuery).trim().toLowerCase();
+    if (!q) return true;
+    const st = c.state || {};
+    const activeAnim = st.playback && st.playback.animation ? String(st.playback.animation).toLowerCase() : '';
+    if (activeAnim && activeAnim === q) return true;
+    if (Array.isArray(st.modifiedAnimations)) {
+      for (const ma of st.modifiedAnimations) {
+        if (String(ma).toLowerCase() === q) return true;
+      }
+    }
+    if (c.changesSummary && Array.isArray(c.changesSummary.animations)) {
+      for (const ca of c.changesSummary.animations) {
+        if (ca && String(ca.name || '').toLowerCase() === q) return true;
+      }
+    }
+    return false;
+  }
+
+  function formatWindowsList(clients) {
+    return clients.map((c) => {
+      const s = summarizeClient(c);
+      return `#${s.windowIndex} (clientId="${s.clientId}", path=${s.skeletonPath || s.skeletonName || 'empty'}, anim=${s.animation || 'none'}, edits=${s.pendingChangesCount}${s.focused ? ', focused' : ''})`;
+    }).join('; ');
+  }
+
+  function resolveBrowserClient(selector, options) {
+    const sel = selector || {};
+    const opts = options || {};
+    const live = getLiveBrowserClients();
+
+    if (live.length === 0) {
+      throw new Error(
+        `No live Spine Preview browser tab connected. Open http://127.0.0.1:${getPort()}/ in your browser first (or pass a workspace file 'path' for disk-only inspection).`
+      );
+    }
+
+    // 1. Explicit clientId (also accepts "#2" or "2" window index shorthand)
+    if (sel.clientId !== undefined && sel.clientId !== null && String(sel.clientId).trim() !== '') {
+      const rawId = String(sel.clientId).trim();
+      let found = live.find((c) => c.clientId === rawId);
+      if (!found) {
+        const numMatch = rawId.match(/^#?(\d+)$/);
+        if (numMatch) {
+          const idx = parseInt(numMatch[1], 10);
+          found = live.find((c) => c.windowIndex === idx);
+        }
+      }
+      if (!found) {
+        throw new Error(`Browser window '${rawId}' not found. Open windows: ${formatWindowsList(live)}`);
+      }
+      return found;
+    }
+
+    let candidates = live.slice();
+    const pathQuery = sel.path || sel.targetPath || sel.spine || '';
+    const animQuery = sel.animation || '';
+
+    // 2. Filter by skeleton path / name
+    if (pathQuery) {
+      const byPath = candidates.filter((c) => clientMatchesPath(c, pathQuery));
+      if (byPath.length === 0) {
+        throw new Error(
+          `No open browser window matches Spine '${pathQuery}'. Open windows: ${formatWindowsList(live)}`
+        );
+      }
+      candidates = byPath;
+    }
+
+    // 3. Filter / tie-break by animation (active or modified)
+    if (animQuery && (candidates.length > 1 || !pathQuery)) {
+      const byAnim = candidates.filter((c) => clientMatchesAnimation(c, animQuery));
+      if (byAnim.length > 0) {
+        candidates = byAnim;
+      } else if (opts.strictAnimation) {
+        throw new Error(
+          `No open browser window is editing animation '${animQuery}'. Open windows: ${formatWindowsList(live)}`
+        );
+      }
+    }
+
+    // 4. Optional preference for windows that actually have pending user edits
+    if (opts.preferWithChanges && candidates.length > 1) {
+      const withEdits = candidates.filter((c) => summarizeClient(c).pendingChangesCount > 0);
+      if (withEdits.length > 0) {
+        candidates = withEdits;
+      }
+    }
+
+    if (candidates.length === 1) {
+      return candidates[0];
+    }
+
+    // 5. Fail closed on ambiguous multi-window mutating/write operations
+    if (opts.requireUnambiguous && candidates.length > 1) {
+      const act = opts.actionName || 'operation';
+      throw new Error(
+        `Ambiguous ${act}: ${candidates.length} browser windows match. Specify 'clientId' (or 'path' + 'animation') to choose the exact window. Matching windows: ${formatWindowsList(candidates)}`
+      );
+    }
+
+    // 6. Default: pick focused window, else activeClientId, else most recently active
+    const focused = candidates.find((c) => c.focused);
+    if (focused) return focused;
+    if (activeClientId) {
+      const actClient = candidates.find((c) => c.clientId === activeClientId);
+      if (actClient) return actClient;
+    }
+    return candidates[0];
+  }
 
   // =========================================================================
   // MCP Sessions (Streamable HTTP + Legacy SSE)
@@ -204,31 +390,20 @@ function createMcpModule(config) {
   }
 
   function getActiveBrowserClient() {
-    if (activeClientId && browserClients.has(activeClientId)) {
-      const c = browserClients.get(activeClientId);
-      if (c && c.res && !c.res.writableEnded) return c;
-      browserClients.delete(activeClientId);
+    const live = getLiveBrowserClients();
+    if (live.length === 0) return null;
+    const focused = live.find((c) => c.focused);
+    if (focused) return focused;
+    if (activeClientId) {
+      const act = live.find((c) => c.clientId === activeClientId);
+      if (act) return act;
     }
-    let best = null;
-    for (const [cid, c] of browserClients.entries()) {
-      if (!c.res || c.res.writableEnded) {
-        browserClients.delete(cid);
-        continue;
-      }
-      if (!best || c.lastSeen > best.lastSeen) {
-        best = c;
-        activeClientId = cid;
-      }
-    }
-    return best;
+    return live[0];
   }
 
-  function sendBrowserCommand(action, payload, timeoutMs) {
-    const client = getActiveBrowserClient();
-    if (!client) {
-      return Promise.reject(new Error(
-        `No live Spine Preview browser tab connected. Open http://127.0.0.1:${getPort()}/ in your browser first (or pass a workspace file 'path' for disk-only inspection).`
-      ));
+  function sendBrowserCommandTo(client, action, payload, timeoutMs) {
+    if (!client || !client.res || client.res.writableEnded) {
+      return Promise.reject(new Error('Target browser window is no longer connected.'));
     }
 
     const requestId = crypto.randomUUID();
@@ -237,7 +412,7 @@ function createMcpModule(config) {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         pendingReplies.delete(requestId);
-        reject(new Error(`Timed out waiting for browser response to '${action}' (${waitMs}ms).`));
+        reject(new Error(`Timed out waiting for browser window #${client.windowIndex} (${client.clientId}) response to '${action}' (${waitMs}ms).`));
       }, waitMs);
 
       pendingReplies.set(requestId, { resolve, reject, timer, clientId: client.clientId });
@@ -252,6 +427,16 @@ function createMcpModule(config) {
     });
   }
 
+  function sendBrowserCommand(action, payload, timeoutMs, selector, resolveOpts) {
+    let client;
+    try {
+      client = resolveBrowserClient(selector, resolveOpts);
+    } catch (err) {
+      return Promise.reject(err);
+    }
+    return sendBrowserCommandTo(client, action, payload, timeoutMs);
+  }
+
   // =========================================================================
   // Windows-Safe Live File Watcher (Parent-Dir fs.watch + Stat Verification)
   // =========================================================================
@@ -261,20 +446,24 @@ function createMcpModule(config) {
   const debounceTimers = new Map();     // absPathLower -> timer
   const selfWriteSuppress = new Map();  // absPathLower -> { expiresAt, source }
 
-  function markSelfWrite(absPath, source) {
+  function markSelfWrite(absPath, source, originClientId) {
     const key = path.resolve(absPath).toLowerCase();
-    selfWriteSuppress.set(key, { expiresAt: Date.now() + 2500, source: source || 'mcp-apply' });
+    selfWriteSuppress.set(key, {
+      expiresAt: Date.now() + 2500,
+      source: source || 'mcp-apply',
+      originClientId: originClientId || null
+    });
   }
 
-  function consumeWriteSource(absPath) {
+  function consumeWriteMeta(absPath) {
     const key = path.resolve(absPath).toLowerCase();
     const entry = selfWriteSuppress.get(key);
     if (entry && entry.expiresAt >= Date.now()) {
       selfWriteSuppress.delete(key);
-      return entry.source;
+      return { source: entry.source, originClientId: entry.originClientId || null };
     }
     selfWriteSuppress.delete(key);
-    return 'external';
+    return { source: 'external', originClientId: null };
   }
 
   function classifyFileKind(relPath) {
@@ -308,11 +497,12 @@ function createMcpModule(config) {
       }
 
       entry.sig = nextSig;
-      const source = consumeWriteSource(entry.absPath);
+      const meta = consumeWriteMeta(entry.absPath);
       const eventPayload = {
         relPath: entry.relPath,
         kind: entry.kind,
-        source,
+        source: meta.source,
+        originClientId: meta.originClientId,
         mtimeMs: Date.now()
       };
       broadcastToBrowsers('file-changed', eventPayload);
@@ -630,13 +820,25 @@ function createMcpModule(config) {
     };
   }
 
-  async function opGetSessionState() {
-    const client = getActiveBrowserClient();
+  async function opListWindows() {
+    const live = getLiveBrowserClients();
+    const active = getActiveBrowserClient();
+    return {
+      count: live.length,
+      activeClientId: active ? active.clientId : null,
+      windows: live.map(summarizeClient)
+    };
+  }
+
+  async function opGetSessionState(opts) {
+    const o = opts || {};
+    const live = getLiveBrowserClients();
+    const windows = live.map(summarizeClient);
     const watched = Array.from(watchedFileEntries.values()).map((e) => ({
       relPath: e.relPath,
       kind: e.kind
     }));
-    if (!client) {
+    if (live.length === 0) {
       return {
         connected: false,
         browserClients: 0,
@@ -645,31 +847,43 @@ function createMcpModule(config) {
         mcpUrl: `http://127.0.0.1:${getPort()}/mcp`,
         sseUrl: `http://127.0.0.1:${getPort()}/sse`,
         watchedFiles: watched,
+        windows: [],
         lastKnownSession: lastSessionSnapshot,
         lastChangeSeq
       };
     }
 
+    const client = resolveBrowserClient({
+      clientId: o.clientId,
+      path: o.path || o.spine,
+      animation: o.animation
+    }, { requireUnambiguous: false });
+
     try {
-      const live = await sendBrowserCommand('getState', {}, 5000);
-      client.state = live;
-      lastSessionSnapshot = live;
+      const liveSnap = await sendBrowserCommandTo(client, 'getState', {}, 5000);
+      client.state = liveSnap;
+      lastSessionSnapshot = liveSnap;
       return {
         connected: true,
-        browserClients: browserClients.size,
+        browserClients: live.length,
         mcpSessions: mcpSessions.size,
         serverUrl: `http://127.0.0.1:${getPort()}/`,
         watchedFiles: watched,
-        changeSeq: lastChangeSeq,
-        ...live
+        changeSeq: client.changeSeq || lastChangeSeq,
+        activeClientId: client.clientId,
+        windows: getLiveBrowserClients().map(summarizeClient),
+        ...liveSnap
       };
     } catch (_) {
       return {
         connected: true,
-        browserClients: browserClients.size,
+        browserClients: live.length,
         mcpSessions: mcpSessions.size,
+        serverUrl: `http://127.0.0.1:${getPort()}/`,
         watchedFiles: watched,
-        changeSeq: lastChangeSeq,
+        changeSeq: client.changeSeq || lastChangeSeq,
+        activeClientId: client.clientId,
+        windows,
         ...(client.state || lastSessionSnapshot || {})
       };
     }
@@ -677,41 +891,45 @@ function createMcpModule(config) {
 
   async function opInspectSkeleton(opts) {
     const o = opts || {};
-    if (o.path) {
+    if (o.path && !o.clientId && o.source !== 'browser') {
       return inspectDiskSkeleton(o.path, o);
     }
-    const client = getActiveBrowserClient();
-    if (!client) {
-      throw new Error('No browser viewer connected and no `path` provided. Open Spine Preview in browser or pass `path`.');
-    }
-    return await sendBrowserCommand('inspectSkeleton', {
+    const client = resolveBrowserClient({
+      clientId: o.clientId,
+      path: o.path,
+      animation: o.animation
+    }, { requireUnambiguous: false });
+    const res = await sendBrowserCommandTo(client, 'inspectSkeleton', {
       sections: o.sections || ['summary', 'animations', 'skins'],
       filter: o.filter || '',
       limit: o.limit || 200,
       includeLivePose: !!o.includeLivePose
     }, 10000);
+    return Object.assign({ clientId: client.clientId, windowIndex: client.windowIndex }, res);
   }
 
   async function opInspectAnimation(animationName, opts) {
     const o = opts || {};
-    if (o.path) {
+    if (o.path && !o.clientId && o.source !== 'browser') {
       return inspectDiskAnimation(o.path, animationName, o);
     }
-    const client = getActiveBrowserClient();
-    if (!client) {
-      throw new Error('No browser viewer connected and no `path` provided.');
-    }
-    return await sendBrowserCommand('inspectAnimation', {
+    const client = resolveBrowserClient({
+      clientId: o.clientId,
+      path: o.path,
+      animation: animationName
+    }, { requireUnambiguous: false });
+    const res = await sendBrowserCommandTo(client, 'inspectAnimation', {
       animation: animationName || null,
       filter: o.filter || '',
       includeKeys: o.includeKeys !== false
     }, 10000);
+    return Object.assign({ clientId: client.clientId, windowIndex: client.windowIndex }, res);
   }
 
   async function opGetUserChanges(opts) {
     const o = opts || {};
-    const client = getActiveBrowserClient();
-    if (!client) {
+    const live = getLiveBrowserClients();
+    if (live.length === 0) {
       if (lastChangesSummary) {
         return {
           connected: false,
@@ -722,32 +940,94 @@ function createMcpModule(config) {
       }
       throw new Error('No live Spine Preview browser tab connected.');
     }
-    const detailed = await sendBrowserCommand('getUserChanges', {
+
+    const cmdPayload = {
       includePatchedJson: !!o.includePatchedJson,
       includeAnimationJson: o.includeAnimationJson !== false,
       patchMode: o.patchMode || 'overrides',
       applyHiddenSlots: o.applyHiddenSlots,
       applyAnimEdits: o.applyAnimEdits !== false,
       syncOverridesToAnimations: o.syncOverridesToAnimations !== false
-    }, 15000);
+    };
+
+    // Query ALL connected windows in parallel (e.g. 10 browser tabs open at once!)
+    if (o.allWindows) {
+      const results = await Promise.all(live.map(async (c) => {
+        try {
+          const det = await sendBrowserCommandTo(c, 'getUserChanges', cmdPayload, 15000);
+          c.changesSummary = det;
+          return {
+            clientId: c.clientId,
+            windowIndex: c.windowIndex,
+            windowTag: '#' + c.windowIndex,
+            focused: !!c.focused,
+            ...det
+          };
+        } catch (err) {
+          return {
+            clientId: c.clientId,
+            windowIndex: c.windowIndex,
+            windowTag: '#' + c.windowIndex,
+            error: String(err && err.message ? err.message : err)
+          };
+        }
+      }));
+      const withChanges = results.filter((r) => r && r.totalChanges > 0);
+      return {
+        connected: true,
+        allWindows: true,
+        windowCount: results.length,
+        windowsWithChangesCount: withChanges.length,
+        windows: results
+      };
+    }
+
+    const client = resolveBrowserClient({
+      clientId: o.clientId,
+      path: o.path || o.targetPath || o.spine,
+      animation: o.animation
+    }, { requireUnambiguous: false, preferWithChanges: true });
+
+    const detailed = await sendBrowserCommandTo(client, 'getUserChanges', cmdPayload, 15000);
+    client.changesSummary = detailed;
     lastChangesSummary = detailed;
+
+    const otherWindows = live
+      .filter((c) => c.clientId !== client.clientId)
+      .map(summarizeClient);
+
     return {
       connected: true,
-      changeSeq: lastChangeSeq,
+      clientId: client.clientId,
+      windowIndex: client.windowIndex,
+      windowTag: '#' + client.windowIndex,
+      changeSeq: client.changeSeq || lastChangeSeq,
+      otherWindowsCount: otherWindows.length,
+      otherWindowsWithChanges: otherWindows.filter((w) => w.pendingChangesCount > 0),
       ...detailed
     };
   }
 
   async function opApplyUserChanges(opts) {
     const o = opts || {};
-    const detailed = await opGetUserChanges({
+    const targetClient = resolveBrowserClient({
+      clientId: o.clientId,
+      path: o.path || o.targetPath || o.spine,
+      animation: o.animation
+    }, {
+      requireUnambiguous: true,
+      preferWithChanges: true,
+      actionName: 'apply_user_changes'
+    });
+
+    const detailed = await sendBrowserCommandTo(targetClient, 'getUserChanges', {
       includePatchedJson: true,
       includeAnimationJson: false,
       patchMode: o.patchMode || 'overrides',
       applyHiddenSlots: o.applyHiddenSlots,
       applyAnimEdits: o.applyAnimEdits !== false,
       syncOverridesToAnimations: o.syncOverridesToAnimations !== false
-    });
+    }, 15000);
 
     if (!detailed.skeleton || detailed.skeleton.type !== 'json') {
       throw new Error('Only Spine .json skeletons can be patched and written back to disk (binary .skel is manifest-only).');
@@ -771,6 +1051,8 @@ function createMcpModule(config) {
     if (o.dryRun) {
       return {
         dryRun: true,
+        clientId: targetClient.clientId,
+        windowIndex: targetClient.windowIndex,
         targetRelPath: path.relative(WORKSPACE_ROOT, absTarget).replace(/\\/g, '/'),
         totalChanges: detailed.totalChanges,
         changes: detailed.changes,
@@ -778,18 +1060,20 @@ function createMcpModule(config) {
       };
     }
 
-    markSelfWrite(absTarget, 'mcp-apply');
+    markSelfWrite(absTarget, 'mcp-apply', targetClient.clientId);
     const writeRes = atomicWriteTextWithBackup(absTarget, detailed.patchedSkeletonJson, o.backup !== false);
 
-    // Ask browser to hot-reload cleanly & reset applied overrides
+    // Reload the originating browser window cleanly & reset its applied overrides
     let reloaded = false;
     try {
-      await sendBrowserCommand('reloadFromDisk', { clearOverrides: true, reason: 'mcp-apply' }, 10000);
+      await sendBrowserCommandTo(targetClient, 'reloadFromDisk', { clearOverrides: true, reason: 'mcp-apply' }, 10000);
       reloaded = true;
     } catch (_) {}
 
     return {
       applied: true,
+      clientId: targetClient.clientId,
+      windowIndex: targetClient.windowIndex,
       targetRelPath: path.relative(WORKSPACE_ROOT, absTarget).replace(/\\/g, '/'),
       backupRelPath: writeRes.backupPath ? path.relative(WORKSPACE_ROOT, writeRes.backupPath).replace(/\\/g, '/') : null,
       bytesWritten: writeRes.bytes,
@@ -809,16 +1093,35 @@ function createMcpModule(config) {
       }
       o._workspaceItem = item;
     }
-    return await sendBrowserCommand('controlViewer', o, 15000);
+    const client = resolveBrowserClient({
+      clientId: o.clientId,
+      path: o.path || o.spine,
+      animation: o.targetAnimation
+    }, { requireUnambiguous: false });
+    const res = await sendBrowserCommandTo(client, 'controlViewer', o, 15000);
+    return Object.assign({ clientId: client.clientId, windowIndex: client.windowIndex }, res);
   }
 
   async function opQuickEdit(opts) {
-    return await sendBrowserCommand('quickEdit', opts || {}, 15000);
+    const o = opts || {};
+    const client = resolveBrowserClient({
+      clientId: o.clientId,
+      path: o.path || o.spine,
+      animation: o.animation
+    }, { requireUnambiguous: !o.clientId && !o.path && getLiveBrowserClients().length > 1, actionName: 'quick_edit' });
+    const res = await sendBrowserCommandTo(client, 'quickEdit', o, 15000);
+    return Object.assign({ clientId: client.clientId, windowIndex: client.windowIndex }, res);
   }
 
   async function opCaptureViewport(opts) {
     const o = opts || {};
-    const res = await sendBrowserCommand('captureViewport', {
+    const client = resolveBrowserClient({
+      clientId: o.clientId,
+      path: o.path || o.spine,
+      animation: o.targetAnimation
+    }, { requireUnambiguous: false });
+    const res = await sendBrowserCommandTo(client, 'captureViewport', {
+      target: o.target || 'auto',
       animation: o.animation,
       time: o.time,
       frame: o.frame,
@@ -836,6 +1139,9 @@ function createMcpModule(config) {
     }
 
     return {
+      clientId: client.clientId,
+      windowIndex: client.windowIndex,
+      target: res.target || 'tool',
       width: res.width,
       height: res.height,
       animation: res.animation,
@@ -864,7 +1170,8 @@ function createMcpModule(config) {
     const spineApi = Object.freeze({
       workspaceRoot: WORKSPACE_ROOT,
       listSpines: (filter) => opListSpines(filter),
-      getState: () => opGetSessionState(),
+      listWindows: () => opListWindows(),
+      getState: (opts) => opGetSessionState(opts),
       inspectSkeleton: (opts) => opInspectSkeleton(opts),
       inspectAnimation: (anim, opts) => opInspectAnimation(anim, opts),
       getUserChanges: (opts) => opGetUserChanges(opts),
@@ -875,6 +1182,9 @@ function createMcpModule(config) {
         const cap = await opCaptureViewport(opts);
         if (opts && opts.returnBase64) return cap;
         return {
+          clientId: cap.clientId,
+          windowIndex: cap.windowIndex,
+          target: cap.target,
           width: cap.width,
           height: cap.height,
           animation: cap.animation,
@@ -896,13 +1206,16 @@ function createMcpModule(config) {
         const abs = resolveWorkspacePath(relPath);
         const text = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
         JSON.parse(text); // Validate JSON before writing
-        markSelfWrite(abs, 'mcp-code-mode');
+        markSelfWrite(abs, 'mcp-code-mode', null);
         const w = atomicWriteTextWithBackup(abs, text, !(opts && opts.backup === false));
+        const watchEntry = watchedFileEntries.get(abs.toLowerCase());
+        if (watchEntry) watchEntry.sig = safeStatSig(abs);
         // Notify browser immediately even before fs.watch debounce
         broadcastToBrowsers('file-changed', {
           relPath: path.relative(WORKSPACE_ROOT, abs).replace(/\\/g, '/'),
           kind: classifyFileKind(relPath),
           source: 'external',
+          originClientId: null,
           mtimeMs: Date.now()
         });
         return {
@@ -967,16 +1280,26 @@ function createMcpModule(config) {
     },
     {
       name: 'get_session_state',
-      description: 'Get live Spine Preview browser session state: connected status, active skeleton, animation, time/frame, skins, selected bone/slot, pending user changes count, and watched files.',
-      inputSchema: { type: 'object', properties: {} }
-    },
-    {
-      name: 'inspect_skeleton',
-      description: 'Inspect skeleton hierarchy & data (bones, slots, skins, animations, events, constraints, drawOrder, or livePose) from the live browser viewer OR a workspace Spine JSON file.',
+      description: 'Get live Spine Preview browser session state: ALL connected browser windows (each with clientId, #windowIndex, skeletonPath, animation, modifiedAnimations, pendingChangesCount, dualMode, focused), plus full live details of the targeted/focused window.',
       inputSchema: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: 'Optional workspace relative path or bundle name to inspect directly from disk (omit to inspect active live browser skeleton).' },
+          clientId: { type: 'string', description: 'Optional browser window clientId or "#N" window index to inspect.' },
+          path: { type: 'string', description: 'Optional workspace Spine relPath or name to select the matching open window.' },
+          animation: { type: 'string', description: 'Optional animation name tie-breaker when multiple windows have the same Spine open.' }
+        }
+      }
+    },
+    {
+      name: 'inspect_skeleton',
+      description: 'Inspect skeleton hierarchy & data (bones, slots, skins, animations, events, constraints, drawOrder, or livePose) from a live browser window OR a workspace Spine JSON file on disk.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          clientId: { type: 'string', description: 'Optional target browser window clientId or "#N" index (routes to that live window).' },
+          path: { type: 'string', description: 'Optional workspace relative path or bundle name (reads from disk by default, or targets matching live browser window when source="browser").' },
+          source: { type: 'string', enum: ['disk', 'browser'], description: 'When path is set, choose "disk" (default) or "browser" to inspect the matching live window.' },
+          animation: { type: 'string', description: 'Optional animation name tie-breaker when routing to a browser window.' },
           sections: {
             type: 'array',
             items: { type: 'string', enum: ['summary', 'bones', 'slots', 'skins', 'animations', 'events', 'constraints', 'drawOrder', 'livePose'] },
@@ -994,8 +1317,10 @@ function createMcpModule(config) {
       inputSchema: {
         type: 'object',
         properties: {
-          animation: { type: 'string', description: 'Animation name (omit to inspect currently active animation in browser).' },
-          path: { type: 'string', description: 'Optional workspace Spine JSON path to read from disk instead of browser.' },
+          animation: { type: 'string', description: 'Animation name (omit to inspect currently active animation in targeted window; also acts as window tie-breaker when multiple tabs are open).' },
+          clientId: { type: 'string', description: 'Optional target browser window clientId or "#N" index.' },
+          path: { type: 'string', description: 'Optional workspace Spine JSON path (reads from disk unless source="browser").' },
+          source: { type: 'string', enum: ['disk', 'browser'], description: 'When path is set, choose "disk" (default) or "browser".' },
           filter: { type: 'string', description: 'Optional substring filter on bone/slot/track names.' },
           includeKeys: { type: 'boolean', description: 'Include full keyframe arrays (default true).' }
         }
@@ -1003,10 +1328,14 @@ function createMcpModule(config) {
     },
     {
       name: 'get_user_changes',
-      description: 'Inspect every modification the user made in the live Spine Preview editor (bone setup overrides + deltas, slot attachment/color overrides, hidden slots, drawOrder reorder, mesh deform/conversions, and Dope Sheet animation keyframe edits). Use this to see what the user changed so you can apply or adapt it to the Spine asset.',
+      description: 'Inspect every modification the user made in the live Spine Preview editor (bone setup overrides + deltas, slot attachment/color overrides, hidden slots, drawOrder reorder, mesh deform/conversions, and Dope Sheet animation keyframe edits). Supports targeting a specific window via clientId/path/animation OR querying ALL open windows at once via allWindows=true.',
       inputSchema: {
         type: 'object',
         properties: {
+          clientId: { type: 'string', description: 'Optional target browser window clientId or "#N" index.' },
+          path: { type: 'string', description: 'Optional workspace Spine relPath or name to target the matching open window.' },
+          animation: { type: 'string', description: 'Optional animation name tie-breaker when multiple windows edit different animations of the same Spine.' },
+          allWindows: { type: 'boolean', description: 'Set true to collect changes from ALL open browser windows in parallel in one call.' },
           includePatchedJson: { type: 'boolean', description: 'Include the complete WYSIWYG-patched Spine skeleton JSON string (default false).' },
           includeAnimationJson: { type: 'boolean', description: 'Include serialized Spine JSON fragments for each modified animation (default true).' },
           patchMode: { type: 'string', enum: ['overrides', 'bakePose'], description: 'How bone/slot changes are compiled when includePatchedJson is true (default "overrides").' },
@@ -1016,11 +1345,14 @@ function createMcpModule(config) {
     },
     {
       name: 'apply_user_changes',
-      description: 'Write the user\'s current live editor modifications directly to the workspace Spine .json file on disk (atomic write + automatic .bak backup + hot-reload browser). Set dryRun=true to preview without writing.',
+      description: 'Write a browser window\'s live editor modifications directly to the workspace Spine .json file on disk (atomic write + automatic .bak backup + hot-reload). Fails closed if multiple windows have unsaved edits and no clientId/path/animation selector is given.',
       inputSchema: {
         type: 'object',
         properties: {
-          targetPath: { type: 'string', description: 'Optional workspace relative path (defaults to the active workspace skeleton file).' },
+          clientId: { type: 'string', description: 'Target browser window clientId or "#N" index (recommended when multiple windows are open).' },
+          path: { type: 'string', description: 'Match the open browser window editing this workspace Spine path/name.' },
+          animation: { type: 'string', description: 'Tie-breaker animation name when multiple windows edit different animations of the same Spine file.' },
+          targetPath: { type: 'string', description: 'Optional workspace relative output path (defaults to the targeted window\'s workspace skeleton file).' },
           patchMode: { type: 'string', enum: ['overrides', 'bakePose'], description: 'Patch mode (default "overrides").' },
           applyHiddenSlots: { type: 'boolean', description: 'Also clear hidden slots in JSON (default: true if any slots are hidden).' },
           applyAnimEdits: { type: 'boolean', description: 'Apply Dope Sheet animation edits (default true).' },
@@ -1032,10 +1364,12 @@ function createMcpModule(config) {
     },
     {
       name: 'control_viewer',
-      description: 'Control the live Spine Preview browser viewer: load any workspace Spine, switch animation/skins, scrub time/frame, play/pause, select bone/slot, toggle debug overlays (bones/mesh/bounds), focus camera, open Dope Sheet, or force hot-reload from disk.',
+      description: 'Control a live Spine Preview browser window: load any workspace Spine, switch animation/skins, scrub time/frame, play/pause, select bone/slot, toggle Dual Screen Mode (Disk vs Tool), toggle debug overlays, focus camera, open Dope Sheet, or force hot-reload from disk.',
       inputSchema: {
         type: 'object',
         properties: {
+          clientId: { type: 'string', description: 'Optional target browser window clientId or "#N" index.' },
+          path: { type: 'string', description: 'Optional workspace Spine path/name to route to the window already showing that Spine.' },
           loadSpine: { type: 'string', description: 'Workspace Spine relative path or name to load in the browser.' },
           animation: { type: 'string', description: 'Animation name to play.' },
           time: { type: 'number', description: 'Seek to exact time in seconds (pauses playback unless playing=true).' },
@@ -1052,7 +1386,18 @@ function createMcpModule(config) {
             },
             description: 'Select a bone, slot, or constraint in Node Tree & viewport.'
           },
-          viewMode: { type: 'string', enum: ['animation', 'atlas', 'bake'] },
+          viewMode: { type: 'string', enum: ['animation', 'dual', 'atlas', 'bake'], description: 'Switch view mode ("dual" shows Disk Version vs Editing Tool side-by-side).' },
+          dualOptions: {
+            type: 'object',
+            properties: {
+              layout: { type: 'string', enum: ['horizontal', 'vertical'] },
+              swapped: { type: 'boolean' },
+              syncCamera: { type: 'boolean' },
+              syncPlayback: { type: 'boolean' },
+              reloadDisk: { type: 'boolean' }
+            },
+            description: 'Configure Dual Screen Mode layout, swap, camera/playback sync, or force disk pane reload.'
+          },
           transformTool: { type: 'string', enum: ['select', 'translate', 'rotate', 'scale', 'shear', 'mesh'] },
           openDopeSheet: { type: 'boolean' },
           camera: {
@@ -1082,10 +1427,13 @@ function createMcpModule(config) {
     },
     {
       name: 'quick_edit',
-      description: 'Apply quick non-destructive live edits inside the browser viewer (bones, slots, drawOrder, or animation keyframes) so the user can visually inspect, adjust, undo, or export them immediately.',
+      description: 'Apply quick non-destructive live edits inside a browser window (bones, slots, drawOrder, or animation keyframes) so the user can visually inspect, compare in Dual Mode, undo, or export them immediately.',
       inputSchema: {
         type: 'object',
         properties: {
+          clientId: { type: 'string', description: 'Optional target browser window clientId or "#N" index (required when multiple windows are open unless path is given).' },
+          path: { type: 'string', description: 'Optional workspace Spine path/name to route to the matching open window.' },
+          animation: { type: 'string', description: 'Optional animation tie-breaker when multiple windows edit the same Spine.' },
           resetAll: { type: 'boolean', description: 'Reset all bone, slot, mesh, and drawOrder overrides first.' },
           bones: {
             type: 'array',
@@ -1161,10 +1509,13 @@ function createMcpModule(config) {
     },
     {
       name: 'capture_viewport',
-      description: 'Capture a live PNG screenshot of the Spine WebGL canvas (optionally setting animation, time/frame, skins, or debug overlays first) and return the image directly.',
+      description: 'Capture a live PNG screenshot of a browser window\'s Spine WebGL canvas — supports single Tool view, Disk view, or side-by-side Dual Compare composite (Disk vs Tool) — and return the image directly.',
       inputSchema: {
         type: 'object',
         properties: {
+          clientId: { type: 'string', description: 'Optional target browser window clientId or "#N" index.' },
+          path: { type: 'string', description: 'Optional workspace Spine path/name to route to the matching open window.' },
+          target: { type: 'string', enum: ['auto', 'tool', 'disk', 'dual'], description: '"auto" (default: dual composite if window is in Dual Mode, else tool), "tool", "disk", or "dual" (labeled side-by-side Disk vs Tool composite).' },
           animation: { type: 'string' },
           time: { type: 'number' },
           frame: { type: 'number' },
@@ -1226,7 +1577,7 @@ function createMcpModule(config) {
       if (name === 'list_workspace_spines') {
         result = await opListSpines(args && args.filter);
       } else if (name === 'get_session_state') {
-        result = await opGetSessionState();
+        result = await opGetSessionState(args);
       } else if (name === 'inspect_skeleton') {
         result = await opInspectSkeleton(args);
       } else if (name === 'inspect_animation') {
@@ -1246,6 +1597,9 @@ function createMcpModule(config) {
           {
             type: 'text',
             text: JSON.stringify({
+              clientId: cap.clientId,
+              windowIndex: cap.windowIndex,
+              target: cap.target,
               width: cap.width,
               height: cap.height,
               animation: cap.animation,
@@ -1288,7 +1642,8 @@ function createMcpModule(config) {
       return { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(data, null, 2) }] };
     }
     if (uri === 'spine-preview://changes') {
-      const data = await opGetUserChanges({ includePatchedJson: false });
+      const multi = getLiveBrowserClients().length > 1;
+      const data = await opGetUserChanges({ includePatchedJson: false, allWindows: multi });
       return { contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(data, null, 2) }] };
     }
     if (uri === 'spine-preview://workspace') {
@@ -1558,9 +1913,10 @@ function createMcpModule(config) {
           codeModeHttp: `${base}/api/code-mode`
         },
         status: {
-          browserClients: browserClients.size,
+          browserClients: getLiveBrowserClients().length,
           mcpSessions: mcpSessions.size,
           watchedFiles: Array.from(watchedFileEntries.values()).map((e) => e.relPath),
+          windows: getLiveBrowserClients().map(summarizeClient),
           changeSeq: lastChangeSeq
         },
         tools: MCP_TOOLS.map((t) => ({ name: t.name, description: t.description.split('\n')[0] })),
@@ -1609,13 +1965,26 @@ function createMcpModule(config) {
         'Connection': 'keep-alive'
       });
 
+      const prev = browserClients.get(clientId);
+      let windowIndex = knownWindowIndices.get(clientId);
+      if (!windowIndex) {
+        windowIndex = nextWindowIndex++;
+        knownWindowIndices.set(clientId, windowIndex);
+      }
+
+      const now = Date.now();
       const entry = {
         clientId,
+        windowIndex,
         res,
-        connectedAt: Date.now(),
-        lastSeen: Date.now(),
-        state: null,
-        watchedFiles: []
+        connectedAt: prev ? prev.connectedAt : now,
+        lastSeen: now,
+        focused: prev ? prev.focused : true,
+        lastActiveAt: now,
+        state: prev ? prev.state : null,
+        watchedFiles: prev ? prev.watchedFiles : [],
+        changesSummary: prev ? prev.changesSummary : null,
+        changeSeq: prev ? prev.changeSeq : 0
       };
       browserClients.set(clientId, entry);
       activeClientId = clientId;
@@ -1623,13 +1992,17 @@ function createMcpModule(config) {
       const port = getPort();
       res.write(`event: connected\ndata: ${JSON.stringify({
         clientId,
+        windowIndex,
+        browserClients: getLiveBrowserClients().length,
         mcpUrl: `http://127.0.0.1:${port}/mcp`,
         sseUrl: `http://127.0.0.1:${port}/sse`,
         mcpSessions: mcpSessions.size
       })}\n\n`);
 
       req.on('close', () => {
-        browserClients.delete(clientId);
+        if (browserClients.get(clientId) === entry) {
+          browserClients.delete(clientId);
+        }
         if (activeClientId === clientId) activeClientId = null;
         for (const [rid, p] of pendingReplies.entries()) {
           if (p.clientId === clientId) {
@@ -1643,6 +2016,60 @@ function createMcpModule(config) {
       return true;
     }
 
+    if (pathname === '/api/bridge/focus' && method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const clientId = body.clientId;
+        const client = clientId ? browserClients.get(clientId) : null;
+        if (client) {
+          client.lastSeen = Date.now();
+          client.focused = !!body.focused;
+          if (body.focused) {
+            client.lastActiveAt = body.lastActiveAt || Date.now();
+            activeClientId = clientId;
+            // Clear focused flag on other tabs in same browser session
+            for (const [cid, other] of browserClients.entries()) {
+              if (cid !== clientId) other.focused = false;
+            }
+          }
+        }
+        sendJson(res, 200, { ok: true, activeClientId });
+      } catch (err) {
+        sendJson(res, 400, { ok: false, error: err.message });
+      }
+      return true;
+    }
+
+    if (pathname === '/api/bridge/save-to-disk' && method === 'POST') {
+      try {
+        const body = await readJsonBody(req);
+        const targetPath = body.targetPath;
+        const patchedJson = body.patchedSkeletonJson;
+        if (!targetPath || typeof patchedJson !== 'string') {
+          throw new Error('Missing targetPath or patchedSkeletonJson.');
+        }
+        const absTarget = resolveWorkspacePath(targetPath);
+        if (path.extname(absTarget).toLowerCase() !== '.json') {
+          throw new Error('Direct disk save only supports Spine .json files.');
+        }
+        const parsedCheck = JSON.parse(patchedJson);
+        if (!parsedCheck || !Array.isArray(parsedCheck.bones)) {
+          throw new Error('Patched skeleton JSON validation failed (missing bones array).');
+        }
+        markSelfWrite(absTarget, 'ui-save-to-disk', body.clientId || null);
+        const writeRes = atomicWriteTextWithBackup(absTarget, patchedJson, body.backup !== false);
+        sendJson(res, 200, {
+          applied: true,
+          targetRelPath: path.relative(WORKSPACE_ROOT, absTarget).replace(/\\/g, '/'),
+          backupRelPath: writeRes.backupPath ? path.relative(WORKSPACE_ROOT, writeRes.backupPath).replace(/\\/g, '/') : null,
+          bytesWritten: writeRes.bytes
+        });
+      } catch (err) {
+        sendJson(res, 400, { applied: false, error: String(err && err.message ? err.message : err) });
+      }
+      return true;
+    }
+
     if (pathname === '/api/bridge/state' && method === 'POST') {
       try {
         const body = await readJsonBody(req);
@@ -1650,12 +2077,18 @@ function createMcpModule(config) {
         const client = clientId ? browserClients.get(clientId) : null;
         if (client) {
           client.lastSeen = Date.now();
+          if (typeof body.focused === 'boolean') client.focused = body.focused;
+          if (typeof body.lastActiveAt === 'number') client.lastActiveAt = body.lastActiveAt;
           client.state = body.session || null;
+          if (body.changesSummary) client.changesSummary = body.changesSummary;
+          if (typeof body.changeSeq === 'number') client.changeSeq = body.changeSeq;
           if (Array.isArray(body.watchedFiles)) {
             client.watchedFiles = body.watchedFiles;
             rebuildWatchedFiles();
           }
-          activeClientId = clientId;
+          if (client.focused || !activeClientId) {
+            activeClientId = clientId;
+          }
         }
         if (body.session) lastSessionSnapshot = body.session;
         if (body.changesSummary) lastChangesSummary = body.changesSummary;
@@ -1665,6 +2098,7 @@ function createMcpModule(config) {
         }
         sendJson(res, 200, {
           ok: true,
+          browserClients: getLiveBrowserClients().length,
           watchedCount: watchedFileEntries.size,
           mcpSessions: mcpSessions.size
         });
