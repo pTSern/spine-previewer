@@ -1053,19 +1053,30 @@
               <label class="toggle-item"><input id="chkMcpAutoDual" type="checkbox" checked /><span>Auto-spawn Dual Mode when disk updates while you have tool edits</span></label>
               <button id="btnMcpOpenDual" class="btn btn-xs btn-accent-soft" type="button">Open Dual</button>
             </div>
+            <div class="mcp-meta-line"><span class="muted">Project ID:</span> <span id="mcpProjectIdentity" class="mono-code">—</span></div>
             <div class="mcp-meta-line"><span class="muted">This window:</span> <span id="mcpThisWindow" class="mono-code">—</span></div>
             <div class="mcp-meta-line"><span class="muted">Watched files:</span> <span id="mcpWatchedList" class="mono-code">None</span></div>
           </div>
 
           <div class="export-section">
-            <div class="export-section-title">Connected Browser Windows (Multi-Window AI Routing)</div>
+            <div class="export-section-title">Connected Windows / Tabs (Multi-Window AI Routing)</div>
             <div id="mcpWindowsList" class="mcp-windows-list">
               <div class="muted">Connecting…</div>
             </div>
           </div>
 
+          <div id="mcpOtherInstancesSection" class="export-section hidden">
+            <div class="export-section-title">Other Running Spine Preview Instances</div>
+            <div id="mcpOtherInstancesList" class="mcp-windows-list"></div>
+          </div>
+
           <div class="export-section">
-            <div class="export-section-title">MCP Endpoints (Zero Separate Server Required)</div>
+            <div class="export-section-title">MCP Endpoints (Project-Scoped &amp; Shared)</div>
+            <div class="mcp-endpoint-row">
+              <span class="mcp-tag">Scoped HTTP</span>
+              <code id="mcpScopedHttpUrl" class="mcp-url">http://127.0.0.1:4177/mcp</code>
+              <button id="btnCopyMcpScopedHttp" class="btn btn-xs" type="button">Copy</button>
+            </div>
             <div class="mcp-endpoint-row">
               <span class="mcp-tag">Streamable HTTP</span>
               <code id="mcpHttpUrl" class="mcp-url">http://127.0.0.1:4177/mcp</code>

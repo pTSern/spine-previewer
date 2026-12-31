@@ -16,14 +16,52 @@ const { exec } = require('child_process');
 const { createMcpModule } = require('./mcp-module');
 
 const TOOL_DIR = __dirname;
-const WORKSPACE_ROOT = path.resolve(TOOL_DIR, '..', '..');
-
 const args = process.argv.slice(2);
 const noOpen = args.includes('--no-open');
+
+function readCliFlag(flag) {
+  const idx = args.indexOf(flag);
+  if (idx >= 0 && args[idx + 1] && !args[idx + 1].startsWith('--')) {
+    return args[idx + 1];
+  }
+  return '';
+}
+
+const workspaceFlag = readCliFlag('--workspace') || process.env.SPINE_PREVIEW_WORKSPACE || '';
+const WORKSPACE_ROOT = workspaceFlag
+  ? path.resolve(workspaceFlag)
+  : path.resolve(TOOL_DIR, '..', '..');
+
+function detectWorkspaceProjectMeta(rootDir) {
+  const folderName = path.basename(rootDir) || 'workspace';
+  let projectName = folderName;
+  let projectUuid = '';
+  let engineVersion = null;
+  try {
+    const ccProjPath = path.join(rootDir, 'project.json');
+    if (fs.existsSync(ccProjPath)) {
+      const pj = JSON.parse(fs.readFileSync(ccProjPath, 'utf8'));
+      if (pj.name) projectName = String(pj.name);
+      if (pj.id) projectUuid = String(pj.id);
+      if (pj.version) engineVersion = String(pj.version);
+    } else {
+      const pkgPath = path.join(rootDir, 'package.json');
+      if (fs.existsSync(pkgPath)) {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+        if (pkg.name) projectName = String(pkg.name);
+      }
+    }
+  } catch (_) {}
+  return { folderName, projectName, projectUuid, engineVersion };
+}
+
+const projectMeta = detectWorkspaceProjectMeta(WORKSPACE_ROOT);
+const requestedProjectId = readCliFlag('--project-id') || process.env.SPINE_PREVIEW_PROJECT_ID || projectMeta.folderName;
+
 let requestedPort = parseInt(process.env.PORT || '4177', 10) || 4177;
-const portFlagIdx = args.indexOf('--port');
-if (portFlagIdx >= 0 && args[portFlagIdx + 1]) {
-  requestedPort = parseInt(args[portFlagIdx + 1], 10) || requestedPort;
+const portFlagVal = readCliFlag('--port');
+if (portFlagVal) {
+  requestedPort = parseInt(portFlagVal, 10) || requestedPort;
 }
 let activePort = requestedPort;
 
@@ -214,7 +252,14 @@ function isInsideDir(targetPath, rootDir) {
 const mcpModule = createMcpModule({
   workspaceRoot: WORKSPACE_ROOT,
   scanWorkspaceSpines,
-  getPort: () => activePort
+  getPort: () => activePort,
+  isHttpActive: () => true,
+  projectId: requestedProjectId,
+  projectName: projectMeta.projectName,
+  projectUuid: projectMeta.projectUuid,
+  engineVersion: projectMeta.engineVersion,
+  hostMode: 'standalone-browser',
+  packageName: 'spine-preview'
 });
 
 async function handleRequest(req, res) {
@@ -293,16 +338,20 @@ function startServer(port, retriesLeft, options) {
       const addr = server.address();
       activePort = typeof addr === 'object' && addr ? addr.port : port;
       const base = `http://127.0.0.1:${activePort}`;
+      const identity = mcpModule.registerInstance();
+      const scopedMcp = `${base}/mcp/${encodeURIComponent(identity.projectId)}`;
       if (!opts.silent) {
+        console.log(`[spine-preview] Project ID:       ${identity.projectId} (${identity.instanceId})`);
         console.log(`[spine-preview] Web UI:           ${base}/`);
         console.log(`[spine-preview] MCP (HTTP):       ${base}/mcp`);
+        console.log(`[spine-preview] MCP (Scoped):     ${scopedMcp}`);
         console.log(`[spine-preview] MCP (Legacy SSE): ${base}/sse`);
         console.log(`[spine-preview] Code-Mode API:    POST ${base}/api/code-mode`);
         console.log(`[spine-preview] Workspace root:   ${WORKSPACE_ROOT}`);
         console.log('[spine-preview] Press Ctrl+C to stop.');
         if (!noOpen && !opts.noOpen) openBrowser(`${base}/`);
       }
-      resolve({ server, port: activePort, mcpModule });
+      resolve({ server, port: activePort, mcpModule, identity });
     });
   });
 }
@@ -317,6 +366,9 @@ if (require.main === module) {
     };
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
+    process.on('exit', () => {
+      try { mcpModule.unregisterInstance(); } catch (_) {}
+    });
   });
 } else {
   module.exports = { startServer, scanWorkspaceSpines, mcpModule, WORKSPACE_ROOT };

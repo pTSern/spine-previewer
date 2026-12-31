@@ -45,23 +45,35 @@
     return (h(c.r) + h(c.g) + h(c.b) + h(c.a)).toLowerCase();
   }
 
+  function mintFreshId(prefix) {
+    return (prefix || 'tab') + '-' + Math.random().toString(36).slice(2, 8) + '-' + Date.now().toString(36);
+  }
+
   function getOrCreateTabClientId() {
     var key = 'spine_preview_client_id';
     try {
       var existing = window.sessionStorage && window.sessionStorage.getItem(key);
       if (existing) return existing;
-      var fresh = 'tab-' + Math.random().toString(36).slice(2, 8) + '-' + Date.now().toString(36);
+      var fresh = mintFreshId('tab');
       if (window.sessionStorage) window.sessionStorage.setItem(key, fresh);
       return fresh;
     } catch (_) {
-      return 'tab-' + Math.random().toString(36).slice(2, 10) + '-' + Date.now().toString(36);
+      return mintFreshId('tab');
     }
+  }
+
+  function persistTabClientId(cid) {
+    try {
+      if (window.sessionStorage && cid) window.sessionStorage.setItem('spine_preview_client_id', cid);
+    } catch (_) {}
   }
 
   function SpineLiveBridge(appBridge) {
     this.app = appBridge; // { state, loadWorkspaceItem, hotReloadActiveBundle, setViewMode, openDualMode, setTransformTool, switchTab, syncDebugCheckboxes, showToast }
     this.clientId = getOrCreateTabClientId();
+    this.tabNonce = mintFreshId('nonce');
     this.windowIndex = null;
+    this.identity = null;
     this.connected = false;
     this.autoReload = true;
     this.autoDualOnConflict = true;
@@ -69,13 +81,18 @@
     this.lastActiveAt = Date.now();
     this.changeSeq = 0;
     this.mcpInfo = null;
+    this._lastMcpSessions = 0;
+    this._lastBrowserClients = 1;
     this._es = null;
+    this._workerPort = null;
+    this._workerPingTimer = 0;
     this._pushTimer = 0;
     this._pulseTimer = 0;
     this._toastTimer = 0;
     this._pendingExternalChange = null;
     this._reloading = false;
     this._lastInteractionPing = 0;
+    this._hostBridge = global.__SPINE_HOST_BRIDGE__ || null;
 
     this._bindUi();
     this._bindFocusTracking();
@@ -87,15 +104,20 @@
       self.focused = !!isFocused;
       if (isFocused) self.lastActiveAt = Date.now();
       if (!self.connected) return;
+      var payload = {
+        clientId: self.clientId,
+        focused: self.focused,
+        visibilityState: document.visibilityState || 'visible',
+        lastActiveAt: self.lastActiveAt
+      };
+      if (self._hostBridge && typeof self._hostBridge.sendFocus === 'function') {
+        self._hostBridge.sendFocus(payload);
+        return;
+      }
       fetch('/api/bridge/focus', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          clientId: self.clientId,
-          focused: self.focused,
-          visibilityState: document.visibilityState || 'visible',
-          lastActiveAt: self.lastActiveAt
-        })
+        body: JSON.stringify(payload)
       }).catch(function () {});
     };
 
@@ -121,31 +143,164 @@
   };
 
   SpineLiveBridge.prototype.start = function () {
+    this._hostBridge = global.__SPINE_HOST_BRIDGE__ || this._hostBridge;
+    if (this._hostBridge && typeof this._hostBridge.connect === 'function') {
+      this._connectHostBridge();
+      return;
+    }
     if (window.location.protocol === 'file:') return;
     this._connect();
     this._fetchMcpInfo();
   };
 
+  SpineLiveBridge.prototype._onConnectedPayload = function (info) {
+    this.connected = true;
+    if (info && info.clientId && info.clientId !== this.clientId) {
+      this.clientId = info.clientId;
+      persistTabClientId(this.clientId);
+    }
+    if (info && typeof info.windowIndex === 'number') this.windowIndex = info.windowIndex;
+    if (info && info.identity) this.identity = info.identity;
+    var sessions = info && typeof info.mcpSessions === 'number' ? info.mcpSessions : 0;
+    var clients = info && typeof info.browserClients === 'number' ? info.browserClients : 1;
+    this._updatePill('connected', sessions, clients);
+    this.pushStateNow();
+  };
+
+  SpineLiveBridge.prototype._connectHostBridge = function () {
+    var self = this;
+    this._hostBridge.connect({
+      clientId: this.clientId,
+      onEvent: function (eventName, data) {
+        if (eventName === 'file-changed') self._onDiskFileChanged(data || {});
+        else if (eventName === 'mcp-activity') self._pulsePill(data && data.tool ? data.tool : 'mcp', data && data.mcpSessions, data && data.browserClients);
+        else if (eventName === 'roster-update') self._updatePill('connected', data && data.mcpSessions, data && data.browserClients);
+        else if (eventName === 'host-status') {
+          self._hostStatus = data || null;
+          self._updatePill('connected', self._lastMcpSessions, self._lastBrowserClients);
+        }
+      },
+      onCommand: function (action, payload) {
+        return self._dispatchCommandAsync(action, payload || {});
+      }
+    }).then(function (info) {
+      self._onConnectedPayload(info || {});
+      return self._fetchMcpInfo();
+    }).catch(function () {
+      self._updatePill('reconnecting', 0, 1);
+    });
+  };
+
   SpineLiveBridge.prototype._connect = function () {
+    var self = this;
+    // Prefer SharedWorker multiplexer so 10+ tabs share 1 single HTTP/1.1 SSE connection
+    // and duplicated tabs are guaranteed unique clientIds without colliding!
+    if (typeof SharedWorker === 'function') {
+      try {
+        var worker = new SharedWorker('./bridge-worker.js?v=1', { name: 'spine-preview-bridge' });
+        var port = worker.port;
+        this._workerPort = port;
+        var workerReady = false;
+        var fallbackTimer = setTimeout(function () {
+          if (!workerReady) {
+            try { port.close(); } catch (_) {}
+            self._workerPort = null;
+            self._connectDirectSse();
+          }
+        }, 2000);
+
+        port.onmessage = function (ev) {
+          var msg = ev.data || {};
+          if (msg.type === 'assigned') {
+            workerReady = true;
+            clearTimeout(fallbackTimer);
+            if (msg.clientId && msg.clientId !== self.clientId) {
+              self.clientId = msg.clientId;
+              persistTabClientId(self.clientId);
+            }
+            return;
+          }
+          if (msg.type === 'connected') {
+            workerReady = true;
+            clearTimeout(fallbackTimer);
+            self._onConnectedPayload(msg.data || {});
+            return;
+          }
+          if (msg.type === 'file-changed') {
+            self._onDiskFileChanged(msg.data || {});
+            return;
+          }
+          if (msg.type === 'mcp-activity') {
+            var act = msg.data || {};
+            self._pulsePill(act.tool || 'mcp', act.mcpSessions, act.browserClients);
+            return;
+          }
+          if (msg.type === 'roster-update') {
+            var r = msg.data || {};
+            self._updatePill(self.connected ? 'connected' : 'reconnecting', r.mcpSessions, r.browserClients);
+            return;
+          }
+          if (msg.type === 'command') {
+            self._handleCommand(msg.data || {});
+            return;
+          }
+          if (msg.type === 'status' && msg.status === 'reconnecting') {
+            self.connected = false;
+            self._updatePill('reconnecting', 0, self._lastBrowserClients);
+          }
+        };
+
+        worker.onerror = function () {
+          if (!workerReady) {
+            clearTimeout(fallbackTimer);
+            self._workerPort = null;
+            self._connectDirectSse();
+          }
+        };
+
+        port.start();
+        port.postMessage({
+          type: 'hello',
+          preferredClientId: this.clientId,
+          tabNonce: this.tabNonce
+        });
+
+        clearInterval(this._workerPingTimer);
+        this._workerPingTimer = setInterval(function () {
+          if (self._workerPort) {
+            try { self._workerPort.postMessage({ type: 'ping' }); } catch (_) {}
+          }
+        }, 7000);
+
+        window.addEventListener('beforeunload', function () {
+          try { if (self._workerPort) self._workerPort.postMessage({ type: 'bye' }); } catch (_) {}
+        });
+        return;
+      } catch (_) {
+        this._workerPort = null;
+      }
+    }
+    this._connectDirectSse();
+  };
+
+  SpineLiveBridge.prototype._connectDirectSse = function () {
     var self = this;
     if (this._es) {
       try { this._es.close(); } catch (_) {}
       this._es = null;
     }
 
-    var es = new EventSource('/api/bridge/events?clientId=' + encodeURIComponent(this.clientId));
+    var url = '/api/bridge/events?clientId=' + encodeURIComponent(this.clientId) + '&tabNonce=' + encodeURIComponent(this.tabNonce);
+    var es = new EventSource(url);
     this._es = es;
 
     es.addEventListener('connected', function (e) {
-      self.connected = true;
       try {
         var info = JSON.parse(e.data || '{}');
-        if (typeof info.windowIndex === 'number') self.windowIndex = info.windowIndex;
-        self._updatePill('connected', info.mcpSessions || 0, info.browserClients || 1);
+        self._onConnectedPayload(info);
       } catch (_) {
-        self._updatePill('connected', 0, 1);
+        self._onConnectedPayload({});
       }
-      self.pushStateNow();
     });
 
     es.addEventListener('file-changed', function (e) {
@@ -158,7 +313,14 @@
     es.addEventListener('mcp-activity', function (e) {
       try {
         var data = JSON.parse(e.data || '{}');
-        self._pulsePill(data.tool || 'mcp', data.mcpSessions);
+        self._pulsePill(data.tool || 'mcp', data.mcpSessions, data.browserClients);
+      } catch (_) {}
+    });
+
+    es.addEventListener('roster-update', function (e) {
+      try {
+        var data = JSON.parse(e.data || '{}');
+        self._updatePill(self.connected ? 'connected' : 'reconnecting', data.mcpSessions, data.browserClients);
       } catch (_) {}
     });
 
@@ -174,21 +336,39 @@
 
     es.onerror = function () {
       self.connected = false;
-      self._updatePill('reconnecting', 0);
+      self._updatePill('reconnecting', 0, self._lastBrowserClients);
     };
+
+    window.addEventListener('beforeunload', function () {
+      if (navigator.sendBeacon) {
+        try {
+          var blob = new Blob([JSON.stringify({ clientId: self.clientId })], { type: 'application/json' });
+          navigator.sendBeacon('/api/bridge/disconnect', blob);
+        } catch (_) {}
+      }
+    });
   };
 
   SpineLiveBridge.prototype._fetchMcpInfo = function () {
     var self = this;
-    fetch('/api/mcp/info')
-      .then(function (r) { return r.ok ? r.json() : null; })
+    var req = (this._hostBridge && typeof this._hostBridge.getMcpInfo === 'function')
+      ? this._hostBridge.getMcpInfo()
+      : fetch('/api/mcp/info').then(function (r) { return r.ok ? r.json() : null; });
+    return Promise.resolve(req)
       .then(function (data) {
-        if (!data) return;
+        if (!data) return null;
         self.mcpInfo = data;
+        if (data.identity) self.identity = data.identity;
         var pill = $('btnMcpStatus');
         if (pill) pill.classList.remove('hidden');
+        self._updatePill(
+          self.connected ? 'connected' : 'reconnecting',
+          (data.status && typeof data.status.mcpSessions === 'number') ? data.status.mcpSessions : self._lastMcpSessions,
+          (data.status && typeof data.status.browserClients === 'number') ? data.status.browserClients : self._lastBrowserClients
+        );
+        return data;
       })
-      .catch(function () {});
+      .catch(function () { return null; });
   };
 
   SpineLiveBridge.prototype._bindUi = function () {
@@ -243,6 +423,13 @@
       });
     }
 
+    var btnCopyScopedHttp = $('btnCopyMcpScopedHttp');
+    if (btnCopyScopedHttp) {
+      btnCopyScopedHttp.addEventListener('click', function () {
+        var url = $('mcpScopedHttpUrl') ? $('mcpScopedHttpUrl').textContent : '';
+        copyText(url, btnCopyScopedHttp);
+      });
+    }
     var btnCopyHttp = $('btnCopyMcpHttp');
     if (btnCopyHttp) {
       btnCopyHttp.addEventListener('click', function () {
@@ -296,11 +483,33 @@
   };
 
   SpineLiveBridge.prototype._updatePill = function (status, mcpSessions, browserClients) {
+    if (typeof mcpSessions === 'number') this._lastMcpSessions = mcpSessions;
+    if (typeof browserClients === 'number' && browserClients >= 0) this._lastBrowserClients = browserClients;
+    var sessions = this._lastMcpSessions;
+    var clients = this._lastBrowserClients;
+
     var pill = $('btnMcpStatus');
     var dot = $('mcpStatusDot');
     var label = $('mcpStatusText');
     if (!pill) return;
     pill.classList.remove('hidden');
+
+    if (this._hostBridge && typeof this._hostBridge.formatPillStatus === 'function') {
+      var custom = this._hostBridge.formatPillStatus({
+        connected: status === 'connected',
+        mcpSessions: sessions,
+        browserClients: clients,
+        identity: this.identity,
+        hostStatus: this._hostStatus
+      });
+      if (custom) {
+        if (dot) dot.className = 'mcp-dot ' + (custom.dotClass || 'live');
+        if (label) label.textContent = custom.label || 'MCP';
+        if (custom.title) pill.title = custom.title;
+        return;
+      }
+    }
+
     if (dot) {
       dot.className = 'mcp-dot ' + (status === 'connected' ? 'live' : 'warn');
     }
@@ -308,17 +517,20 @@
       if (status !== 'connected') {
         label.textContent = 'Sync…';
       } else {
-        var winTag = (typeof this.windowIndex === 'number' && browserClients > 1) ? (' · W#' + this.windowIndex) : '';
-        label.textContent = (mcpSessions > 0 ? ('Live · MCP (' + mcpSessions + ')') : 'Live · MCP') + winTag;
+        var winTag = (typeof this.windowIndex === 'number' && clients > 1) ? (' · W#' + this.windowIndex) : '';
+        label.textContent = (sessions > 0 ? ('Live · MCP (' + sessions + ')') : 'Live · MCP') + winTag;
       }
+    }
+    if (this.identity && this.identity.projectId) {
+      pill.title = 'Project: ' + this.identity.projectId + (typeof this.windowIndex === 'number' ? (' · Window #' + this.windowIndex) : '');
     }
   };
 
-  SpineLiveBridge.prototype._pulsePill = function (toolName, mcpSessions) {
+  SpineLiveBridge.prototype._pulsePill = function (toolName, mcpSessions, browserClients) {
     var pill = $('btnMcpStatus');
     if (!pill) return;
-    if (typeof mcpSessions === 'number') {
-      this._updatePill(this.connected ? 'connected' : 'reconnecting', mcpSessions);
+    if (typeof mcpSessions === 'number' || typeof browserClients === 'number') {
+      this._updatePill(this.connected ? 'connected' : 'reconnecting', mcpSessions, browserClients);
     }
     pill.classList.add('mcp-pulse');
     clearTimeout(this._pulseTimer);
@@ -357,19 +569,51 @@
     var modal = $('mcpModal');
     if (!modal) return;
     var self = this;
-    fetch('/api/mcp/info')
-      .then(function (r) { return r.ok ? r.json() : self.mcpInfo; })
+    var infoPromise = (this._hostBridge && typeof this._hostBridge.getMcpInfo === 'function')
+      ? Promise.resolve(this._hostBridge.getMcpInfo())
+      : fetch('/api/mcp/info').then(function (r) { return r.ok ? r.json() : self.mcpInfo; });
+
+    infoPromise
       .then(function (info) {
         if (!info) return;
         self.mcpInfo = info;
-        if ($('mcpHttpUrl')) $('mcpHttpUrl').textContent = info.endpoints.mcpStreamableHttp;
-        if ($('mcpSseUrl')) $('mcpSseUrl').textContent = info.endpoints.mcpLegacySse;
-        if ($('mcpCodeModeUrl')) $('mcpCodeModeUrl').textContent = info.endpoints.codeModeHttp;
+        if (info.identity) self.identity = info.identity;
+        var eps = info.endpoints || {};
+        if ($('mcpScopedHttpUrl')) $('mcpScopedHttpUrl').textContent = eps.mcpScopedHttp || eps.mcpStreamableHttp || '— (Inactive)';
+        if ($('mcpHttpUrl')) $('mcpHttpUrl').textContent = eps.mcpStreamableHttp || '— (Inactive)';
+        if ($('mcpSseUrl')) $('mcpSseUrl').textContent = eps.mcpLegacySse || '— (Inactive)';
+        if ($('mcpCodeModeUrl')) $('mcpCodeModeUrl').textContent = eps.codeModeHttp || '— (Inactive)';
         if ($('mcpConfigPre')) {
-          $('mcpConfigPre').textContent = JSON.stringify(info.clientConfigSnippets.antigravityOrCursor, null, 2);
+          var snippet = info.clientConfigSnippets && info.clientConfigSnippets.antigravityOrCursor;
+          $('mcpConfigPre').textContent = snippet
+            ? JSON.stringify(snippet, null, 2)
+            : '// Standalone HTTP MCP server is currently inactive.\n// Connect via pts-cc-mcp Hub or activate Standalone MCP.';
+        }
+        if ($('mcpProjectIdentity')) {
+          var id = info.identity || self.identity;
+          $('mcpProjectIdentity').textContent = id
+            ? (id.projectId + ' [' + id.hostMode + '] · ' + id.workspaceRoot)
+            : '—';
         }
         if ($('mcpThisWindow')) {
           $('mcpThisWindow').textContent = (typeof self.windowIndex === 'number' ? ('#' + self.windowIndex + ' · ') : '') + self.clientId;
+        }
+        if ($('mcpOtherInstancesSection') && $('mcpOtherInstancesList')) {
+          var others = Array.isArray(info.otherInstances) ? info.otherInstances : [];
+          if (others.length > 0) {
+            $('mcpOtherInstancesSection').classList.remove('hidden');
+            var ow = $('mcpOtherInstancesList');
+            ow.innerHTML = '';
+            for (var oi = 0; oi < others.length; oi++) {
+              var inst = others[oi];
+              var oRow = document.createElement('div');
+              oRow.className = 'mcp-window-row';
+              oRow.innerHTML = '<div class="mcp-win-left"><span class="mcp-win-id">' + inst.projectId + '</span><span class="mcp-win-path">' + (inst.scopedMcpUrl || inst.mcpUrl || '') + '</span></div><div class="mcp-win-right"><span>' + (inst.hostMode || '') + '</span></div>';
+              ow.appendChild(oRow);
+            }
+          } else {
+            $('mcpOtherInstancesSection').classList.add('hidden');
+          }
         }
         if ($('mcpWatchedList')) {
           var watched = (info.status && info.status.watchedFiles) || [];
@@ -382,7 +626,7 @@
           var wrap = $('mcpWindowsList');
           wrap.innerHTML = '';
           if (wins.length === 0) {
-            wrap.innerHTML = '<div class="muted">No connected browser windows</div>';
+            wrap.innerHTML = '<div class="muted">No connected viewer windows</div>';
           } else {
             for (var wi = 0; wi < wins.length; wi++) {
               var w = wins[wi];
@@ -435,6 +679,9 @@
         }
         if ($('chkMcpAutoReload')) $('chkMcpAutoReload').checked = self.autoReload;
         if ($('chkMcpAutoDual')) $('chkMcpAutoDual').checked = self.autoDualOnConflict;
+        if (self._hostBridge && typeof self._hostBridge.onRenderMcpModal === 'function') {
+          self._hostBridge.onRenderMcpModal(info);
+        }
       })
       .catch(function () {});
     modal.classList.remove('hidden');
@@ -563,11 +810,14 @@
       changesSummary: exporter ? exporter.getChangesSummary() : null,
       changeSeq: this.changeSeq
     };
-    fetch('/api/bridge/state', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
-    }).then(function (r) { return r.ok ? r.json() : null; }).then(function (res) {
+    var req = (this._hostBridge && typeof this._hostBridge.pushState === 'function')
+      ? Promise.resolve(this._hostBridge.pushState(body))
+      : fetch('/api/bridge/state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      }).then(function (r) { return r.ok ? r.json() : null; });
+    req.then(function (res) {
       if (res && typeof res.browserClients === 'number') {
         self._updatePill('connected', res.mcpSessions || 0, res.browserClients);
       }
@@ -580,7 +830,7 @@
     var bundle = st && st.activeBundle;
     var exporter = st && st.exporter;
     if (!bundle || !bundle._workspaceItem || bundle.skeletonType !== 'json' || !exporter) {
-      return Promise.reject(new Error('Direct disk save requires a Workspace Spine .json loaded via server.js.'));
+      return Promise.reject(new Error('Direct disk save requires a Workspace Spine .json loaded from project.'));
     }
     var detailed = exporter.getDetailedChangesForAI({
       includePatchedJson: true,
@@ -592,25 +842,33 @@
     if (!detailed || !detailed.patchedSkeletonJson) {
       return Promise.reject(new Error('Could not build patched skeleton JSON.'));
     }
-    return fetch('/api/bridge/save-to-disk', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        clientId: this.clientId,
-        targetPath: bundle._workspaceItem.relPath,
-        patchedSkeletonJson: detailed.patchedSkeletonJson,
-        backup: true
-      })
-    }).then(function (r) {
-      return r.json().then(function (data) {
-        if (!r.ok || !data.applied) {
-          throw new Error((data && data.error) || ('HTTP ' + r.status));
-        }
-        self._hideDiskConflictBanner();
-        return self._triggerHotReload({ clearOverrides: true, reason: 'ui-save-to-disk', changedFile: bundle._workspaceItem.relPath }).then(function () {
-          self.showLiveToast('✓ Saved Tool edits → Disk (.bak created)');
+    var payload = {
+      clientId: this.clientId,
+      targetPath: bundle._workspaceItem.relPath,
+      patchedSkeletonJson: detailed.patchedSkeletonJson,
+      backup: true
+    };
+    var saveReq = (this._hostBridge && typeof this._hostBridge.saveToDisk === 'function')
+      ? Promise.resolve(this._hostBridge.saveToDisk(payload))
+      : fetch('/api/bridge/save-to-disk', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      }).then(function (r) {
+        return r.json().then(function (data) {
+          if (!r.ok) throw new Error((data && data.error) || ('HTTP ' + r.status));
           return data;
         });
+      });
+
+    return saveReq.then(function (data) {
+      if (!data || !data.applied) {
+        throw new Error((data && data.error) || 'Failed saving to disk');
+      }
+      self._hideDiskConflictBanner();
+      return self._triggerHotReload({ clearOverrides: true, reason: 'ui-save-to-disk', changedFile: bundle._workspaceItem.relPath }).then(function () {
+        self.showLiveToast('✓ Saved Tool edits → Disk (.bak created)');
+        return data;
       });
     });
   };
@@ -720,13 +978,9 @@
     }).catch(function () {});
   };
 
-  SpineLiveBridge.prototype._handleCommand = function (cmd) {
+  SpineLiveBridge.prototype._dispatchCommandAsync = function (action, payload) {
     var self = this;
-    var reqId = cmd.requestId;
-    var action = cmd.action;
-    var payload = cmd.payload || {};
-
-    Promise.resolve().then(function () {
+    return Promise.resolve().then(function () {
       if (action === 'getState') return self.buildSessionSnapshot();
       if (action === 'inspectSkeleton') return self._cmdInspectSkeleton(payload);
       if (action === 'inspectAnimation') return self._cmdInspectAnimation(payload);
@@ -735,8 +989,17 @@
       if (action === 'controlViewer') return self._cmdControlViewer(payload);
       if (action === 'quickEdit') return self._cmdQuickEdit(payload);
       if (action === 'captureViewport') return self._cmdCaptureViewport(payload);
-      throw new Error('Unsupported browser command: ' + action);
-    }).then(function (result) {
+      throw new Error('Unsupported viewer command: ' + action);
+    });
+  };
+
+  SpineLiveBridge.prototype._handleCommand = function (cmd) {
+    var self = this;
+    var reqId = cmd.requestId;
+    var action = cmd.action;
+    var payload = cmd.payload || {};
+
+    this._dispatchCommandAsync(action, payload).then(function (result) {
       self._reply(reqId, true, result);
     }).catch(function (err) {
       self._reply(reqId, false, err);
