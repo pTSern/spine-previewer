@@ -683,12 +683,13 @@
    * Builds a loadable bundle directly from a server-provided workspace item
    * (used when running via tools/spine-preview/server.js).
    */
-  function fetchWorkspaceBundle(item) {
-    var skelFetch = fetch(item.skeletonUrl).then(function (r) {
+  function fetchWorkspaceBundle(item, cacheBust) {
+    var bust = cacheBust ? ('&_t=' + Date.now()) : '';
+    var skelFetch = fetch(item.skeletonUrl + bust, { cache: 'no-store' }).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status + ' loading ' + item.skeletonName);
       return item.skeletonType === 'skel' ? r.arrayBuffer() : r.text();
     });
-    var atlasFetch = fetch(item.atlasUrl).then(function (r) {
+    var atlasFetch = fetch(item.atlasUrl + bust, { cache: 'no-store' }).then(function (r) {
       if (!r.ok) throw new Error('HTTP ' + r.status + ' loading ' + item.atlasName);
       return r.text();
     });
@@ -705,7 +706,7 @@
       var autoPma = atlasMeta.pma || /[-_]pma\b/i.test(item.atlasName);
 
       var serverImages = (item.textures || []).map(function (t) {
-        return { name: t.name, path: t.relPath || t.name, url: t.url };
+        return { name: t.name, path: t.relPath || t.name, url: t.url + bust };
       });
 
       for (var i = 0; i < atlasMeta.pages.length; i++) {
@@ -723,6 +724,7 @@
         id: 'ws:' + item.relPath,
         name: item.name,
         folder: item.folder,
+        _workspaceItem: item,
         skeleton: {
           entry: { name: item.skeletonName, path: item.relPath },
           type: item.skeletonType,

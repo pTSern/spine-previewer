@@ -172,11 +172,12 @@
     this.activeGizmoDrag = null;   // { tool, part, boneIndex, pivotX, pivotY, startAngle, curAngle, ... }
     this.hiddenSlots = {};
     this.soloSlotIndex = -1;
-    this.boneOverrides = {}; // { [boneIndex]: { x?, y?, rotation?, scaleX?, scaleY?, shearX?, shearY? } }
+    this.originalBoneSetup = {}; // { [boneIndex]: { x, y, rotation, scaleX, scaleY, shearX, shearY } }
+    this.boneOverrides = {}; // { [boneIndex]: { x?, y?, rotation?, scaleX?, scaleY?, shearX?, shearY? } } (Setup Pose overrides)
     this.slotOverrides = {}; // { [slotIndex]: { attachmentName?, color? } }
     this.drawOrderOverride = null; // null | number[] (setup slot indices in bottom->top draw order)
-    this.meshOverrides = {}; // { [slotIndex]: { attachmentName, attachment, isWeighted, deform: number[] } }
-    this.meshConvertedAttachments = {}; // { [slotIndex]: { attachmentName, originalAttachment, meshAttachment, cols, rows } }
+    this.meshOverrides = {}; // { [slotIndex]: { attachmentName, placeholderKey, attachment, deformAttachment, isWeighted, delta: number[] } }
+    this.meshConvertedAttachments = {}; // { [slotIndex]: { attachmentName, placeholderKey, originalAttachment, meshAttachment, replacedSkins, cols, rows } }
     this.meshSelection = { slotIndex: -1, vertices: {} }; // { slotIndex, vertices: { [vi]: true } }
     this.meshBrushRadius = 0; // world px soft-selection radius (0 = hard selection)
     this.hoveredMeshVertex = -1;
@@ -185,6 +186,7 @@
     this.originalAnimations = {}; // { [animName]: { timelines, duration } }
     this.modifiedAnimations = {}; // { [animName]: { editedTrackIds, editCount, originalDuration } }
     this._sourceJsonCache = null;
+    this._origJsonCurvesCache = {};
     this._pickVerts = new Float32Array(2048);
     this._lastView = null;
     this._lastInspectorNotify = 0;
@@ -296,6 +298,7 @@
     this.activeGizmoDrag = null;
     this.hiddenSlots = {};
     this.soloSlotIndex = -1;
+    this.originalBoneSetup = {};
     this.boneOverrides = {};
     this.slotOverrides = {};
     this.drawOrderOverride = null;
@@ -308,6 +311,7 @@
     this.originalAnimations = {};
     this.modifiedAnimations = {};
     this._sourceJsonCache = null;
+    this._origJsonCurvesCache = {};
 
     this._resetGLState();
   };
@@ -436,6 +440,7 @@
 
       self.skeletonData = skeletonData;
       self.skeleton = new spine.Skeleton(skeletonData);
+      self._captureOriginalBoneSetup();
       self._applyFlip();
 
       self.animationStateData = new spine.AnimationStateData(skeletonData);
@@ -957,7 +962,10 @@
     }
 
     if (this.playing && delta > 0) {
+      this._syncBoneSetupOverridesToData();
       this.animationState.update(delta);
+      this.skeleton.setToSetupPose();
+      this._applyFlip();
       this.animationState.apply(this.skeleton);
       this._applyInspectorOverrides();
       this._updateWorldTransform(delta, false);
@@ -1265,7 +1273,8 @@
     if (!pt) return null;
 
     var lp = this.getBoneLocalPose(g.bone);
-    if (!lp) return null;
+    var setup = this.getBoneSetupPose(g.bone);
+    if (!lp || !setup) return null;
 
     var part = forcedPart || this.hitTestGizmo(clientX, clientY);
     if (!part) {
@@ -1288,6 +1297,13 @@
     var prevOverride = this.boneOverrides[g.boneIndex]
       ? Object.assign({}, this.boneOverrides[g.boneIndex])
       : null;
+
+    var animRatioScaleX = Math.abs(setup.scaleX) > 1e-6
+      ? (lp.scaleX / setup.scaleX)
+      : this._probeAnimBoneScaleRatio(g.boneIndex, 'scaleX');
+    var animRatioScaleY = Math.abs(setup.scaleY) > 1e-6
+      ? (lp.scaleY / setup.scaleY)
+      : this._probeAnimBoneScaleRatio(g.boneIndex, 'scaleY');
 
     this.activeGizmoDrag = {
       tool: this.transformTool,
@@ -1314,6 +1330,13 @@
       startScaleY: lp.scaleY,
       startShearX: lp.shearX,
       startShearY: lp.shearY,
+      animDeltaX: lp.x - setup.x,
+      animDeltaY: lp.y - setup.y,
+      animDeltaRot: lp.rotation - setup.rotation,
+      animRatioScaleX: animRatioScaleX,
+      animRatioScaleY: animRatioScaleY,
+      animDeltaShearX: lp.shearX - setup.shearX,
+      animDeltaShearY: lp.shearY - setup.shearY,
       startAng: startAng,
       lastAng: startAng,
       accumAng: 0,
@@ -1324,7 +1347,8 @@
   };
 
   /**
-   * Updates the active bone transform live during Left-Mouse drag. Returns readout text.
+   * Updates the active bone transform live during Left-Mouse drag.
+   * Stores exact Setup Pose values in boneOverrides so Editor playback and Exported JSON match 100%.
    */
   SpinePreviewEngine.prototype.updateGizmoDrag = function (clientX, clientY, snapKey) {
     var d = this.activeGizmoDrag;
@@ -1352,11 +1376,9 @@
         if (d.part !== 'y') nx = Math.round(nx / 5) * 5;
         if (d.part !== 'x') ny = Math.round(ny / 5) * 5;
       }
-      if (d.part !== 'y') ov.x = Math.round(nx * 100) / 100;
-      if (d.part !== 'x') ov.y = Math.round(ny * 100) / 100;
-      readout = 'Pos (' + (d.part.toUpperCase()) + '): ' +
-        (typeof ov.x === 'number' ? ov.x : d.startX).toFixed(1) + ', ' +
-        (typeof ov.y === 'number' ? ov.y : d.startY).toFixed(1);
+      if (d.part !== 'y') ov.x = Math.round((nx - d.animDeltaX) * 1000) / 1000;
+      if (d.part !== 'x') ov.y = Math.round((ny - d.animDeltaY) * 1000) / 1000;
+      readout = 'Pos (' + (d.part.toUpperCase()) + '): ' + nx.toFixed(1) + ', ' + ny.toFixed(1);
     } else if (d.tool === 'rotate') {
       var curAng = Math.atan2(pt.y - d.pivotY, pt.x - d.pivotX) * (180 / Math.PI);
       var step = curAng - d.lastAng;
@@ -1367,8 +1389,8 @@
       d.curAng = curAng;
       var nr = d.startRotation + d.accumAng * sign;
       if (snapKey) nr = Math.round(nr / 15) * 15;
-      ov.rotation = Math.round(nr * 100) / 100;
-      readout = 'Rot: ' + ov.rotation.toFixed(1) + '°' + (snapKey ? ' (15° snap)' : '');
+      ov.rotation = Math.round((nr - d.animDeltaRot) * 1000) / 1000;
+      readout = 'Rot: ' + nr.toFixed(1) + '°' + (snapKey ? ' (15° snap)' : '');
     } else if (d.tool === 'scale') {
       var baseStep = Math.max(12, d.handleLen);
       var sx = d.startScaleX;
@@ -1377,12 +1399,14 @@
         var projX = dwX * d.uX.x + dwY * d.uX.y;
         sx = d.startScaleX + (projX / baseStep) * Math.max(0.5, Math.abs(d.startScaleX));
         if (snapKey) sx = Math.round(sx * 10) / 10;
-        ov.scaleX = Math.round(sx * 1000) / 1000;
+        var setupSx = Math.abs(d.animRatioScaleX) > 1e-6 ? (sx / d.animRatioScaleX) : sx;
+        ov.scaleX = Math.round(setupSx * 10000) / 10000;
       } else if (d.part === 'y') {
         var projY = dwX * d.uY.x + dwY * d.uY.y;
         sy = d.startScaleY + (projY / baseStep) * Math.max(0.5, Math.abs(d.startScaleY));
         if (snapKey) sy = Math.round(sy * 10) / 10;
-        ov.scaleY = Math.round(sy * 1000) / 1000;
+        var setupSy = Math.abs(d.animRatioScaleY) > 1e-6 ? (sy / d.animRatioScaleY) : sy;
+        ov.scaleY = Math.round(setupSy * 10000) / 10000;
       } else {
         // Uniform scale from horizontal/upward screen drag
         var screenDelta = ((clientX - d.startClientX) - (clientY - d.startClientY)) / 140;
@@ -1393,27 +1417,25 @@
           sx = Math.round(sx * 10) / 10;
           sy = Math.round(sy * 10) / 10;
         }
-        ov.scaleX = Math.round(sx * 1000) / 1000;
-        ov.scaleY = Math.round(sy * 1000) / 1000;
+        var uSx = Math.abs(d.animRatioScaleX) > 1e-6 ? (sx / d.animRatioScaleX) : sx;
+        var uSy = Math.abs(d.animRatioScaleY) > 1e-6 ? (sy / d.animRatioScaleY) : sy;
+        ov.scaleX = Math.round(uSx * 10000) / 10000;
+        ov.scaleY = Math.round(uSy * 10000) / 10000;
       }
-      readout = 'Scale (' + (d.part === 'xy' ? 'UNI' : d.part.toUpperCase()) + '): ' +
-        (typeof ov.scaleX === 'number' ? ov.scaleX : d.startScaleX).toFixed(2) + ', ' +
-        (typeof ov.scaleY === 'number' ? ov.scaleY : d.startScaleY).toFixed(2);
+      readout = 'Scale (' + (d.part === 'xy' ? 'UNI' : d.part.toUpperCase()) + '): ' + sx.toFixed(2) + ', ' + sy.toFixed(2);
     } else if (d.tool === 'shear') {
       var shx = d.startShearX;
       var shy = d.startShearY;
       if (d.part === 'x') {
-        // Drag perpendicular to X axis (along uY) tilts shearX smoothly
         var pX = (dwX * d.uY.x + dwY * d.uY.y) / Math.max(10, d.handleLen) * 55;
         shx = d.startShearX + pX;
         if (snapKey) shx = Math.round(shx / 5) * 5;
-        ov.shearX = Math.round(shx * 100) / 100;
+        ov.shearX = Math.round((shx - d.animDeltaShearX) * 1000) / 1000;
       } else if (d.part === 'y') {
-        // Drag perpendicular to Y axis (along -uX) tilts shearY smoothly
         var pY = -(dwX * d.uX.x + dwY * d.uX.y) / Math.max(10, d.handleLen) * 55;
         shy = d.startShearY + pY;
         if (snapKey) shy = Math.round(shy / 5) * 5;
-        ov.shearY = Math.round(shy * 100) / 100;
+        ov.shearY = Math.round((shy - d.animDeltaShearY) * 1000) / 1000;
       } else {
         shx = d.startShearX + (clientX - d.startClientX) * 0.45;
         shy = d.startShearY - (clientY - d.startClientY) * 0.45;
@@ -1421,12 +1443,10 @@
           shx = Math.round(shx / 5) * 5;
           shy = Math.round(shy / 5) * 5;
         }
-        ov.shearX = Math.round(shx * 100) / 100;
-        ov.shearY = Math.round(shy * 100) / 100;
+        ov.shearX = Math.round((shx - d.animDeltaShearX) * 1000) / 1000;
+        ov.shearY = Math.round((shy - d.animDeltaShearY) * 1000) / 1000;
       }
-      readout = 'Shear (' + d.part.toUpperCase() + '): ' +
-        (typeof ov.shearX === 'number' ? ov.shearX : d.startShearX).toFixed(1) + '°, ' +
-        (typeof ov.shearY === 'number' ? ov.shearY : d.startShearY).toFixed(1) + '°';
+      readout = 'Shear (' + d.part.toUpperCase() + '): ' + shx.toFixed(1) + '°, ' + shy.toFixed(1) + '°';
     }
 
     this._reapplyCurrentPose();
@@ -1472,10 +1492,107 @@
     return this.soloSlotIndex >= 0 || Object.keys(this.hiddenSlots).length > 0;
   };
 
+  SpinePreviewEngine.prototype._captureOriginalBoneSetup = function () {
+    this.originalBoneSetup = {};
+    if (!this.skeleton || !this.skeleton.bones) return;
+    for (var i = 0; i < this.skeleton.bones.length; i++) {
+      var s = this.getBoneSetupPose(this.skeleton.bones[i]);
+      if (!s) continue;
+      this.originalBoneSetup[i] = {
+        x: s.x || 0,
+        y: s.y || 0,
+        rotation: s.rotation || 0,
+        scaleX: typeof s.scaleX === 'number' ? s.scaleX : 1,
+        scaleY: typeof s.scaleY === 'number' ? s.scaleY : 1,
+        shearX: s.shearX || 0,
+        shearY: s.shearY || 0
+      };
+    }
+  };
+
+  SpinePreviewEngine.prototype.getOriginalBoneSetup = function (boneIndex) {
+    if (this.originalBoneSetup && this.originalBoneSetup[boneIndex]) {
+      return this.originalBoneSetup[boneIndex];
+    }
+    var bone = this.skeleton && this.skeleton.bones && this.skeleton.bones[boneIndex];
+    var s = bone ? this.getBoneSetupPose(bone) : null;
+    if (!s) return { x: 0, y: 0, rotation: 0, scaleX: 1, scaleY: 1, shearX: 0, shearY: 0 };
+    return {
+      x: s.x || 0, y: s.y || 0, rotation: s.rotation || 0,
+      scaleX: typeof s.scaleX === 'number' ? s.scaleX : 1,
+      scaleY: typeof s.scaleY === 'number' ? s.scaleY : 1,
+      shearX: s.shearX || 0, shearY: s.shearY || 0
+    };
+  };
+
+  SpinePreviewEngine.prototype._syncBoneSetupOverridesToData = function () {
+    if (!this.skeleton || !this.skeleton.bones) return;
+    var bones = this.skeleton.bones;
+    for (var i = 0; i < bones.length; i++) {
+      var orig = this.originalBoneSetup[i];
+      if (!orig) continue;
+      var setup = this.getBoneSetupPose(bones[i]);
+      if (!setup) continue;
+      var ov = this.boneOverrides[i];
+      setup.x = (ov && typeof ov.x === 'number') ? ov.x : orig.x;
+      setup.y = (ov && typeof ov.y === 'number') ? ov.y : orig.y;
+      setup.rotation = (ov && typeof ov.rotation === 'number') ? ov.rotation : orig.rotation;
+      setup.scaleX = (ov && typeof ov.scaleX === 'number') ? ov.scaleX : orig.scaleX;
+      setup.scaleY = (ov && typeof ov.scaleY === 'number') ? ov.scaleY : orig.scaleY;
+      setup.shearX = (ov && typeof ov.shearX === 'number') ? ov.shearX : orig.shearX;
+      setup.shearY = (ov && typeof ov.shearY === 'number') ? ov.shearY : orig.shearY;
+    }
+  };
+
+  SpinePreviewEngine.prototype._probeAnimBoneScaleRatio = function (boneIndex, prop) {
+    if (!this.skeleton || !this.skeleton.bones[boneIndex]) return 1;
+    if (!this.animationState || !this.currentAnimation) return 1;
+    var bone = this.skeleton.bones[boneIndex];
+    var setup = this.getBoneSetupPose(bone);
+    var lp = this.getBoneLocalPose(bone);
+    if (!setup || !lp) return 1;
+    var savedSetup = setup[prop];
+    var savedLive = lp[prop];
+    setup[prop] = 1;
+    lp[prop] = 1;
+    this.animationState.apply(this.skeleton);
+    var ratio = lp[prop];
+    setup[prop] = savedSetup;
+    lp[prop] = savedLive;
+    return isFinite(ratio) ? ratio : 1;
+  };
+
+  /**
+   * Sets a Bone override from a desired LIVE local value at the current animation frame.
+   * Converts into the exact Setup Pose value so Editor playback and Exported JSON are 100% identical!
+   */
   SpinePreviewEngine.prototype.setBoneOverride = function (boneIndex, prop, value) {
     if (!this.skeleton || !this.skeleton.bones[boneIndex]) return;
+    var bone = this.skeleton.bones[boneIndex];
+    var lp = this.getBoneLocalPose(bone);
+    var setup = this.getBoneSetupPose(bone);
+    var setupVal = value;
+    if (lp && setup) {
+      if (prop === 'scaleX' || prop === 'scaleY') {
+        var animRatio = Math.abs(setup[prop]) > 1e-6
+          ? (lp[prop] / setup[prop])
+          : this._probeAnimBoneScaleRatio(boneIndex, prop);
+        setupVal = Math.abs(animRatio) > 1e-6 ? (value / animRatio) : value;
+      } else if (prop === 'x' || prop === 'y' || prop === 'rotation' || prop === 'shearX' || prop === 'shearY') {
+        var animDelta = lp[prop] - setup[prop];
+        setupVal = value - animDelta;
+      }
+    }
+    this.setBoneSetupOverride(boneIndex, prop, Math.round(setupVal * 10000) / 10000);
+  };
+
+  /**
+   * Directly sets a Bone's Setup Pose override property.
+   */
+  SpinePreviewEngine.prototype.setBoneSetupOverride = function (boneIndex, prop, setupValue) {
+    if (!this.skeleton || !this.skeleton.bones[boneIndex]) return;
     if (!this.boneOverrides[boneIndex]) this.boneOverrides[boneIndex] = {};
-    this.boneOverrides[boneIndex][prop] = value;
+    this.boneOverrides[boneIndex][prop] = setupValue;
     this._reapplyCurrentPose();
     this._notifyChanges();
   };
@@ -1869,14 +1986,16 @@
     return next;
   };
 
-  SpinePreviewEngine.prototype.setMeshOverride = function (slotIndex, attachment, deformArray) {
-    if (!this.skeleton || !this.skeleton.slots[slotIndex] || !attachment || !deformArray) return false;
+  SpinePreviewEngine.prototype.setMeshOverride = function (slotIndex, attachment, deltaArray) {
+    if (!this.skeleton || !this.skeleton.slots[slotIndex] || !attachment || !deltaArray) return false;
+    var slot = this.skeleton.slots[slotIndex];
     this.meshOverrides[slotIndex] = {
       attachmentName: attachment.name,
+      placeholderKey: this.getSlotAttachmentPlaceholderName(slot, attachment),
       attachment: attachment,
       deformAttachment: this.getMeshDeformTargetAttachment(attachment),
       isWeighted: !!attachment.bones,
-      deform: deformArray.slice()
+      delta: deltaArray.slice()
     };
     this._reapplyCurrentPose();
     this._notifyChanges();
@@ -1988,10 +2107,13 @@
     }
 
     var prevOverride = this.meshOverrides[target.slotIndex]
-      ? Object.assign({}, this.meshOverrides[target.slotIndex], { deform: this.meshOverrides[target.slotIndex].deform.slice() })
+      ? Object.assign({}, this.meshOverrides[target.slotIndex], { delta: (this.meshOverrides[target.slotIndex].delta || []).slice() })
       : null;
 
-    var baseDeform = this.getCurrentFullDeformArray(target.slot, target.attachment);
+    var defLen = this.getMeshDeformLength(target.attachment);
+    var prevDelta = (prevOverride && prevOverride.delta && prevOverride.delta.length === defLen)
+      ? prevOverride.delta.slice()
+      : new Array(defLen).fill(0);
 
     this.activeMeshDrag = {
       slotIndex: target.slotIndex,
@@ -2003,8 +2125,9 @@
       startWorldX: pt.x,
       startWorldY: pt.y,
       prevOverride: prevOverride,
-      baseDeform: baseDeform,
-      lastDeform: baseDeform.slice(),
+      prevDelta: prevDelta,
+      lastDelta: prevDelta.slice(),
+      lastDeform: this.getCurrentFullDeformArray(target.slot, target.attachment),
       changed: false
     };
     return this.activeMeshDrag;
@@ -2031,19 +2154,21 @@
       deltaMap[vKeys[i]] = { dx: dwX * w, dy: dwY * w };
     }
 
-    var nextDeform = this.applyWorldDeltasToDeform(d.slot, d.attachment, d.baseDeform, deltaMap);
-    if (!nextDeform) return '';
+    var nextDelta = this.applyWorldDeltasToDeform(d.slot, d.attachment, d.prevDelta, deltaMap);
+    if (!nextDelta) return '';
 
     d.changed = true;
-    d.lastDeform = nextDeform;
+    d.lastDelta = nextDelta;
     this.meshOverrides[d.slotIndex] = {
       attachmentName: d.attachment.name,
+      placeholderKey: this.getSlotAttachmentPlaceholderName(d.slot, d.attachment),
       attachment: d.attachment,
       deformAttachment: this.getMeshDeformTargetAttachment(d.attachment),
       isWeighted: !!d.attachment.bones,
-      deform: nextDeform
+      delta: nextDelta
     };
     this._reapplyCurrentPose();
+    d.lastDeform = this.getCurrentFullDeformArray(d.slot, d.attachment);
     this._notifyChanges();
 
     var cnt = d.selectedIndices.length;
@@ -2127,15 +2252,19 @@
     var dx = targetWorldX - curX;
     var dy = targetWorldY - curY;
     var prevOverride = this.meshOverrides[slotIndex]
-      ? Object.assign({}, this.meshOverrides[slotIndex], { deform: this.meshOverrides[slotIndex].deform.slice() })
+      ? Object.assign({}, this.meshOverrides[slotIndex], { delta: (this.meshOverrides[slotIndex].delta || []).slice() })
       : null;
-    var baseDeform = this.getCurrentFullDeformArray(slot, att);
+    var defLen = this.getMeshDeformLength(att);
+    var prevDelta = (prevOverride && prevOverride.delta && prevOverride.delta.length === defLen)
+      ? prevOverride.delta.slice()
+      : new Array(defLen).fill(0);
     var deltaMap = {};
     deltaMap[vertexIndex] = { dx: dx, dy: dy };
-    var nextDeform = this.applyWorldDeltasToDeform(slot, att, baseDeform, deltaMap);
-    if (!nextDeform) return null;
-    this.setMeshOverride(slotIndex, att, nextDeform);
-    return { slotIndex: slotIndex, attachment: att, prevOverride: prevOverride, nextDeform: nextDeform };
+    var nextDelta = this.applyWorldDeltasToDeform(slot, att, prevDelta, deltaMap);
+    if (!nextDelta) return null;
+    this.setMeshOverride(slotIndex, att, nextDelta);
+    var fullDeform = this.getCurrentFullDeformArray(slot, att);
+    return { slotIndex: slotIndex, attachment: att, prevOverride: prevOverride, nextDelta: nextDelta, nextDeform: fullDeform };
   };
 
   /**
@@ -2161,25 +2290,28 @@
     }
 
     var prevOverride = this.meshOverrides[slotIndex]
-      ? Object.assign({}, this.meshOverrides[slotIndex], { deform: this.meshOverrides[slotIndex].deform.slice() })
+      ? Object.assign({}, this.meshOverrides[slotIndex], { delta: (this.meshOverrides[slotIndex].delta || []).slice() })
       : null;
-    var baseDeform = this.getCurrentFullDeformArray(slot, att);
-    var nextDeform = null;
+    var defLen = this.getMeshDeformLength(att);
+    var prevDelta = (prevOverride && prevOverride.delta && prevOverride.delta.length === defLen)
+      ? prevOverride.delta.slice()
+      : new Array(defLen).fill(0);
+    var nextDelta = null;
 
     if (op.type === 'resetSelected') {
-      nextDeform = baseDeform.slice();
+      nextDelta = prevDelta.slice();
       var wMap = this.getMeshVertexWeightMap(att);
       for (var r = 0; r < sel.length; r++) {
         var info = wMap[sel[r]];
         if (!info) continue;
         if (!info.weighted) {
-          nextDeform[info.deformOffset] = att.vertices[info.deformOffset] || 0;
-          nextDeform[info.deformOffset + 1] = att.vertices[info.deformOffset + 1] || 0;
+          nextDelta[info.deformOffset] = 0;
+          nextDelta[info.deformOffset + 1] = 0;
         } else {
           for (var j = 0; j < info.influences.length; j++) {
             var inf = info.influences[j];
-            nextDeform[inf.deformOffset] = 0;
-            nextDeform[inf.deformOffset + 1] = 0;
+            nextDelta[inf.deformOffset] = 0;
+            nextDelta[inf.deformOffset + 1] = 0;
           }
         }
       }
@@ -2251,12 +2383,13 @@
           };
         }
       }
-      nextDeform = this.applyWorldDeltasToDeform(slot, att, baseDeform, deltaMap);
+      nextDelta = this.applyWorldDeltasToDeform(slot, att, prevDelta, deltaMap);
     }
 
-    if (!nextDeform) return null;
-    this.setMeshOverride(slotIndex, att, nextDeform);
-    return { slotIndex: slotIndex, attachment: att, prevOverride: prevOverride, nextDeform: nextDeform };
+    if (!nextDelta) return null;
+    this.setMeshOverride(slotIndex, att, nextDelta);
+    var fullDeform = this.getCurrentFullDeformArray(slot, att);
+    return { slotIndex: slotIndex, attachment: att, prevOverride: prevOverride, nextDelta: nextDelta, nextDeform: fullDeform };
   };
 
   /**
@@ -2378,23 +2511,33 @@
     }
 
     // Store conversion record and replace inside active skin so animations keep resolving it cleanly
+    var placeholderKey = this.getSlotAttachmentPlaceholderName(slot, regAtt) || regAtt.name;
     var replacedSkins = [];
     var skins = (this.skeletonData && this.skeletonData.skins) || [];
     for (var si = 0; si < skins.length; si++) {
       var sk = skins[si];
-      if (sk && sk.attachments && sk.attachments[slotIndex] && sk.attachments[slotIndex][regAtt.name] === regAtt) {
-        sk.attachments[slotIndex][regAtt.name] = mesh;
-        replacedSkins.push(sk.name);
+      if (!sk || !sk.attachments || !sk.attachments[slotIndex]) continue;
+      var skMap = sk.attachments[slotIndex];
+      var mKeys = Object.keys(skMap);
+      for (var mk = 0; mk < mKeys.length; mk++) {
+        if (skMap[mKeys[mk]] === regAtt) {
+          skMap[mKeys[mk]] = mesh;
+          replacedSkins.push({ skinName: sk.name, key: mKeys[mk] });
+        }
       }
     }
-    if (this.skeleton.skin && this.skeleton.skin.attachments && this.skeleton.skin.attachments[slotIndex] &&
-        this.skeleton.skin.attachments[slotIndex][regAtt.name] === regAtt) {
-      this.skeleton.skin.attachments[slotIndex][regAtt.name] = mesh;
+    if (this.skeleton.skin && this.skeleton.skin.attachments && this.skeleton.skin.attachments[slotIndex]) {
+      var curMap = this.skeleton.skin.attachments[slotIndex];
+      var cmKeys = Object.keys(curMap);
+      for (var cm = 0; cm < cmKeys.length; cm++) {
+        if (curMap[cmKeys[cm]] === regAtt) curMap[cmKeys[cm]] = mesh;
+      }
     }
 
     this.meshConvertedAttachments[slotIndex] = {
       slotIndex: slotIndex,
       attachmentName: regAtt.name,
+      placeholderKey: placeholderKey,
       originalAttachment: regAtt,
       meshAttachment: mesh,
       replacedSkins: replacedSkins,
@@ -2415,13 +2558,21 @@
     var skins = (this.skeletonData && this.skeletonData.skins) || [];
     for (var i = 0; i < skins.length; i++) {
       var sk = skins[i];
-      if (sk && sk.attachments && sk.attachments[slotIndex] && sk.attachments[slotIndex][rec.attachmentName] === rec.meshAttachment) {
-        sk.attachments[slotIndex][rec.attachmentName] = rec.originalAttachment;
+      if (!sk || !sk.attachments || !sk.attachments[slotIndex]) continue;
+      var skMap = sk.attachments[slotIndex];
+      var mKeys = Object.keys(skMap);
+      for (var mk = 0; mk < mKeys.length; mk++) {
+        if (skMap[mKeys[mk]] === rec.meshAttachment) {
+          skMap[mKeys[mk]] = rec.originalAttachment;
+        }
       }
     }
-    if (this.skeleton.skin && this.skeleton.skin.attachments && this.skeleton.skin.attachments[slotIndex] &&
-        this.skeleton.skin.attachments[slotIndex][rec.attachmentName] === rec.meshAttachment) {
-      this.skeleton.skin.attachments[slotIndex][rec.attachmentName] = rec.originalAttachment;
+    if (this.skeleton.skin && this.skeleton.skin.attachments && this.skeleton.skin.attachments[slotIndex]) {
+      var curMap = this.skeleton.skin.attachments[slotIndex];
+      var cmKeys = Object.keys(curMap);
+      for (var cm = 0; cm < cmKeys.length; cm++) {
+        if (curMap[cmKeys[cm]] === rec.meshAttachment) curMap[cmKeys[cm]] = rec.originalAttachment;
+      }
     }
     var slot = this.skeleton.slots[slotIndex];
     if (slot && this.getSlotAttachment(slot) === rec.meshAttachment) {
@@ -2440,6 +2591,7 @@
 
   SpinePreviewEngine.prototype._reapplyCurrentPose = function () {
     if (!this.skeleton) return;
+    this._syncBoneSetupOverridesToData();
     this.skeleton.setToSetupPose();
     this._applyFlip();
     if (this.animationState && this.currentAnimation) {
@@ -2454,21 +2606,8 @@
 
   SpinePreviewEngine.prototype._applyInspectorOverrides = function () {
     if (!this.skeleton) return;
-    var bKeys = Object.keys(this.boneOverrides);
-    for (var i = 0; i < bKeys.length; i++) {
-      var bIdx = parseInt(bKeys[i], 10);
-      var bone = this.skeleton.bones[bIdx];
-      var ov = this.boneOverrides[bKeys[i]];
-      if (!bone || !ov) continue;
-      var lp = this.getBoneLocalPose(bone);
-      if (typeof ov.x === 'number') lp.x = ov.x;
-      if (typeof ov.y === 'number') lp.y = ov.y;
-      if (typeof ov.rotation === 'number') lp.rotation = ov.rotation;
-      if (typeof ov.scaleX === 'number') lp.scaleX = ov.scaleX;
-      if (typeof ov.scaleY === 'number') lp.scaleY = ov.scaleY;
-      if (typeof ov.shearX === 'number') lp.shearX = ov.shearX;
-      if (typeof ov.shearY === 'number') lp.shearY = ov.shearY;
-    }
+    // NOTE: Bone overrides are synced directly into bone.data Setup Pose via _syncBoneSetupOverridesToData()
+    // BEFORE setToSetupPose() + animationState.apply() so Editor playback matches Exported JSON 100%!
 
     var sKeys = Object.keys(this.slotOverrides);
     for (var j = 0; j < sKeys.length; j++) {
@@ -2507,20 +2646,99 @@
       this.setDrawOrderIndicesOnSkeleton(this.drawOrderOverride);
     }
 
-    // Apply live Mesh Deform overrides
+    // Apply live Mesh Deform overrides as pure additive setup-vertex delta (never double-bakes animation deform!)
     var mKeys = Object.keys(this.meshOverrides || {});
     for (var m = 0; m < mKeys.length; m++) {
       var mSlotIdx = parseInt(mKeys[m], 10);
       var mSlot = this.skeleton.slots[mSlotIdx];
       var mOv = this.meshOverrides[mKeys[m]];
-      if (!mSlot || !mOv || !mOv.deform) continue;
+      if (!mSlot || !mOv || !mOv.delta) continue;
       var curAtt = this.getSlotAttachment(mSlot);
       if (curAtt && this.isMeshAttachment(curAtt) &&
           (curAtt === mOv.attachment || curAtt.name === mOv.attachmentName ||
            this.getMeshDeformTargetAttachment(curAtt) === mOv.deformAttachment)) {
-        this.setSlotDeformArray(mSlot, mOv.deform);
+        var baseDef = this.getCurrentFullDeformArray(mSlot, curAtt);
+        var len = Math.min(baseDef.length, mOv.delta.length);
+        for (var vi = 0; vi < len; vi++) {
+          baseDef[vi] += mOv.delta[vi];
+        }
+        this.setSlotDeformArray(mSlot, baseDef);
       }
     }
+  };
+
+  /**
+   * Resolves the exact skin placeholder key (slot attachment key in Spine JSON) for a live Attachment.
+   * Crucial when a skin uses placeholders where skinMapKey !== attachment.name!
+   */
+  SpinePreviewEngine.prototype.getSlotAttachmentPlaceholderName = function (slot, att) {
+    if (!slot) return null;
+    var targetAtt = (arguments.length >= 2) ? att : this.getSlotAttachment(slot);
+    if (!targetAtt) return null;
+    var slotIndex = (slot.data && typeof slot.data.index === 'number')
+      ? slot.data.index
+      : (this.skeleton ? this.skeleton.slots.indexOf(slot) : -1);
+    if (slotIndex < 0) return targetAtt.name || null;
+
+    var searchSkin = function (sk) {
+      if (!sk || !sk.attachments || !sk.attachments[slotIndex]) return null;
+      var map = sk.attachments[slotIndex];
+      var keys = Object.keys(map);
+      for (var i = 0; i < keys.length; i++) {
+        if (map[keys[i]] === targetAtt) return keys[i];
+      }
+      return null;
+    };
+
+    if (this.skeleton && this.skeleton.skin) {
+      var k1 = searchSkin(this.skeleton.skin);
+      if (k1) return k1;
+    }
+    if (this.skeletonData && this.skeletonData.defaultSkin) {
+      var k2 = searchSkin(this.skeletonData.defaultSkin);
+      if (k2) return k2;
+    }
+    var skins = (this.skeletonData && this.skeletonData.skins) || [];
+    for (var s = 0; s < skins.length; s++) {
+      var k3 = searchSkin(skins[s]);
+      if (k3) return k3;
+    }
+    if (slot.data && slot.data.attachmentName) {
+      var setupResolved = this.findAttachmentForSlot(slotIndex, slot.data.attachmentName);
+      if (setupResolved === targetAtt) return slot.data.attachmentName;
+    }
+    return targetAtt.name || null;
+  };
+
+  /**
+   * Resolves all `{ skinName, placeholderKey }` locations for an attachment on `slotIndex`.
+   */
+  SpinePreviewEngine.prototype.findAttachmentSkinLocations = function (slotIndex, targetAtt, fallbackName) {
+    var locs = [];
+    var skins = (this.skeletonData && this.skeletonData.skins) || [];
+    for (var i = 0; i < skins.length; i++) {
+      var sk = skins[i];
+      if (!sk || !sk.attachments || !sk.attachments[slotIndex]) continue;
+      var map = sk.attachments[slotIndex];
+      var keys = Object.keys(map);
+      for (var k = 0; k < keys.length; k++) {
+        var entry = map[keys[k]];
+        if (targetAtt && entry === targetAtt) {
+          locs.push({ skinName: sk.name, placeholderKey: keys[k] });
+        }
+      }
+    }
+    if (locs.length === 0 && fallbackName) {
+      for (var j = 0; j < skins.length; j++) {
+        var sk2 = skins[j];
+        if (!sk2 || !sk2.attachments || !sk2.attachments[slotIndex]) continue;
+        var map2 = sk2.attachments[slotIndex];
+        if (map2[fallbackName]) {
+          locs.push({ skinName: sk2.name, placeholderKey: fallbackName });
+        }
+      }
+    }
+    return locs;
   };
 
   SpinePreviewEngine.prototype.findAttachmentForSlot = function (slotIndex, attachmentName) {

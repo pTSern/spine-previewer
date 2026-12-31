@@ -641,6 +641,7 @@
     }
 
     var savedMetaBez = (tl.__bezierMeta && tl.__bezierMeta[i]) ? tl.__bezierMeta[i].slice() : null;
+    var savedMetaV4Abs = (tl.__v4AbsMeta && tl.__v4AbsMeta[i]) ? tl.__v4AbsMeta[i].slice() : null;
 
     if (!isV4) {
       var BSIZE = (spine.CurveTimeline && spine.CurveTimeline.BEZIER_SIZE) || 19;
@@ -663,7 +664,7 @@
             ];
           }
         } else if (!savedMetaBez) {
-          // Approximate normalized handles from 9-point LUT
+          // Approximate normalized handles from 9-point LUT (only when no JSON source exists, e.g. binary .skel)
           var p3x = tl.curves[base + 5];
           var p3y = tl.curves[base + 6];
           var p7x = tl.curves[base + 13];
@@ -688,7 +689,7 @@
       var dt = Math.max(1e-6, (t2 - t1) || 1);
       var dv = (v2 - v1);
       var bez4 = savedMetaBez || [0.25, 0.1, 0.25, 1];
-      var rawAbs = null;
+      var rawAbs = savedMetaV4Abs || null;
 
       if (!savedMetaBez && jsonKf && Array.isArray(jsonKf.curve) && jsonKf.curve.length >= 4) {
         rawAbs = jsonKf.curve.slice();
@@ -739,7 +740,9 @@
 
     var spine = this.spine;
     var isV4 = this.isV4Runtime();
-    var sourceJson = this.isAnimationModified(name) ? null : this._getSourceJson();
+    // Always keep sourceJson available per UNTOUCHED track so editing Track 1 never corrupts curves on Track 2..N!
+    var sourceJson = this._getSourceJson();
+    var modRec = this.modifiedAnimations && this.modifiedAnimations[name];
     var timelines = anim.timelines || [];
     var tracks = [];
 
@@ -748,7 +751,8 @@
       var info = classifyTimeline(spine, tl, this.skeletonData, t);
       var entries = info.entries;
       var count = getTimelineFrameCount(tl, entries);
-      var jsonArr = findOriginalJsonTrackArray(sourceJson, name, info);
+      var trackWasEdited = !!(modRec && (modRec.globalRetimed || (modRec.editedTrackIds && modRec.editedTrackIds[info.id])));
+      var jsonArr = (!trackWasEdited && !tl.__bezierMeta) ? findOriginalJsonTrackArray(sourceJson, name, info) : null;
       var keys = [];
 
       for (var i = 0; i < count; i++) {
@@ -909,6 +913,7 @@
     // Spine 4.x CurveTimeline
     var bezIdx = 0;
     var numCh = channelGetters ? channelGetters.length : 1;
+    var v4AbsMeta = {};
     for (var j = 0; j < count - 1; j++) {
       var k1 = keys[j];
       var k2 = keys[j + 1];
@@ -920,6 +925,7 @@
         var t1 = k1.time;
         var t2 = k2.time;
         var dt = t2 - t1;
+        var chAbs = [];
         for (var ch = 0; ch < numCh; ch++) {
           var v1 = channelGetters ? channelGetters[ch](k1) : 0;
           var v2 = channelGetters ? channelGetters[ch](k2) : 0;
@@ -936,13 +942,16 @@
             cx2 = t1 + nb[2] * dt;
             cy2 = v1 + nb[3] * dv;
           }
+          chAbs.push(cx1, cy1, cx2, cy2);
           tl.setBezier(bezIdx++, j, ch, t1, v1, cx1, cy1, cx2, cy2, t2, v2);
         }
+        v4AbsMeta[j] = chAbs;
       } else {
         tl.setLinear(j);
       }
     }
     tl.__bezierMeta = bezMeta;
+    tl.__v4AbsMeta = v4AbsMeta;
     if (typeof tl.shrink === 'function') {
       tl.shrink(bezIdx);
     }
@@ -1644,17 +1653,33 @@
     var hasOrder = Array.isArray(this.drawOrderOverride);
 
     if (bKeys.length > 0 || sKeys.length > 0 || mKeys.length > 0 || hasOrder) {
+      // Capture current live bone poses and modified property flags BEFORE restoring setup overrides
+      var liveBonePoses = {};
+      var savedBoneOvs = {};
+      for (var bi0 = 0; bi0 < bKeys.length; bi0++) {
+        var bIdx0 = parseInt(bKeys[bi0], 10);
+        var bObj0 = this.skeleton.bones[bIdx0];
+        savedBoneOvs[bIdx0] = Object.assign({}, this.boneOverrides[bKeys[bi0]]);
+        if (bObj0) {
+          var lp0 = this.getBoneLocalPose(bObj0);
+          if (lp0) liveBonePoses[bIdx0] = Object.assign({}, lp0);
+        }
+      }
+      // Restore setup overrides back to original setup before upserting animation keyframes
+      for (var bi1 = 0; bi1 < bKeys.length; bi1++) {
+        delete this.boneOverrides[bKeys[bi1]];
+      }
+      this._syncBoneSetupOverridesToData();
+
       for (var i = 0; i < bKeys.length; i++) {
         var bIdx = parseInt(bKeys[i], 10);
-        var ov = this.boneOverrides[bKeys[i]];
-        var bone = this.skeleton.bones[bIdx];
-        if (!bone || !ov) continue;
-        var lp = this.getBoneLocalPose(bone);
+        var ov = savedBoneOvs[bIdx];
+        var lp = liveBonePoses[bIdx];
+        if (!lp || !ov) continue;
         if (typeof ov.rotation === 'number') { this.upsertBoneKeyframe(name, bIdx, 'rotate', t, lp); keyedCount++; }
         if (typeof ov.x === 'number' || typeof ov.y === 'number') { this.upsertBoneKeyframe(name, bIdx, 'translate', t, lp); keyedCount++; }
         if (typeof ov.scaleX === 'number' || typeof ov.scaleY === 'number') { this.upsertBoneKeyframe(name, bIdx, 'scale', t, lp); keyedCount++; }
         if (typeof ov.shearX === 'number' || typeof ov.shearY === 'number') { this.upsertBoneKeyframe(name, bIdx, 'shear', t, lp); keyedCount++; }
-        delete this.boneOverrides[bKeys[i]];
       }
       for (var j = 0; j < sKeys.length; j++) {
         var sIdx = parseInt(sKeys[j], 10);
@@ -1674,11 +1699,15 @@
       for (var m = 0; m < mKeys.length; m++) {
         var mIdx = parseInt(mKeys[m], 10);
         var mov = this.meshOverrides[mKeys[m]];
-        if (mov && mov.attachment && mov.deform) {
-          this.upsertDeformKeyframe(name, mIdx, mov.attachment, t, mov.deform);
+        var mSlot = this.skeleton.slots[mIdx];
+        if (mov && mov.attachment && mSlot) {
+          var fullDef = this.getCurrentFullDeformArray(mSlot, mov.attachment);
+          delete this.meshOverrides[mKeys[m]];
+          this.upsertDeformKeyframe(name, mIdx, mov.attachment, t, fullDef);
           keyedCount++;
+        } else {
+          delete this.meshOverrides[mKeys[m]];
         }
-        delete this.meshOverrides[mKeys[m]];
       }
       if (hasOrder) {
         this.upsertDrawOrderKeyframe(name, t, this.drawOrderOverride);
@@ -1704,8 +1733,9 @@
     if (sel && sel.type === 'slot' && this.skeleton.slots[sel.index]) {
       var sl = this.skeleton.slots[sel.index];
       var att = this.getSlotAttachment(sl);
+      var attKey = this.getSlotAttachmentPlaceholderName(sl, att);
       var sp = this.getSlotActivePose(sl);
-      this.upsertSlotKeyframe(name, sel.index, 'attachment', t, att ? att.name : null);
+      this.upsertSlotKeyframe(name, sel.index, 'attachment', t, attKey || null);
       if (sp && sp.color) this.upsertSlotKeyframe(name, sel.index, 'color', t, sp.color);
       keyedCount = 2;
       return { keyedCount: keyedCount, source: 'selectedSlot' };
@@ -1804,7 +1834,14 @@
       });
       updates.push({ trackId: tr.id, track: tr, keys: newKeys });
     }
-    return this.applyTrackMutations(name, updates, { isGlobal: true, explicitDuration: dur });
+    if (this.modifiedAnimations[name]) {
+      this.modifiedAnimations[name].reversedCount = (this.modifiedAnimations[name].reversedCount || 0) + 1;
+    }
+    var ok = this.applyTrackMutations(name, updates, { isGlobal: true, explicitDuration: dur });
+    if (ok && this.modifiedAnimations[name]) {
+      this.modifiedAnimations[name].reversed = !this.modifiedAnimations[name].reversed;
+    }
+    return ok;
   };
 
   // =========================================================================
@@ -1828,11 +1865,16 @@
       } else if (versionMode === 'v37') {
         obj.curve = [r4(nb[0]), r4(nb[1]), r4(nb[2]), r4(nb[3])];
       } else {
-        // Spine 4.x: absolute [cx1, cy1, cx2, cy2, ...] per channel
+        // Spine 4.x: preserve exact per-channel absolute Bezier handles if unmodified, else compute cleanly
+        var getters = chGetters || [function () { return 0; }];
+        if (k1.rawCurve && Array.isArray(k1.rawCurve.v4Abs) && k1.rawCurve.v4Abs.length >= getters.length * 4 &&
+            !k1.curveDirty && !k1.timeDirty && !k1.valueDirty) {
+          obj.curve = k1.rawCurve.v4Abs.slice(0, getters.length * 4).map(r4);
+          return;
+        }
         var arr = [];
         var t1 = k1.time;
         var dt = (k2.time - t1);
-        var getters = chGetters || [function () { return 0; }];
         for (var c = 0; c < getters.length; c++) {
           var v1 = getters[c](k1);
           var v2 = getters[c](k2);
@@ -1884,6 +1926,10 @@
         var sv = typeof v.value === 'number' ? v.value : 1;
         if (Math.abs(sv - 1) > 1e-4) o.value = r4(sv);
         writeCurveToJsonKf(o, k, next, versionMode, [function (kf) { return typeof kf.values.value === 'number' ? kf.values.value : 1; }]);
+      } else if (pt === 'inherit') {
+        var inhNames = ['Normal', 'OnlyTranslation', 'NoRotationOrReflection', 'NoScale', 'NoScaleOrReflection', 'NoFlip'];
+        var inhVal = typeof v.inherit === 'string' ? v.inherit : (inhNames[v.inherit] || 'Normal');
+        if (inhVal !== 'Normal') o.inherit = inhVal;
       } else if (pt === 'attachment') {
         o.name = v.name || null;
       } else if (pt === 'rgba' || pt === 'color') {
@@ -2110,9 +2156,10 @@
       }
     }
 
-    // Sync times/deletions for complex tracks (deform, attachments, ik, transform, path, physics)
+    // Sync times/deletions/reversals for complex tracks (deform, attachments, ik, transform, path, physics)
     var syncArrayTimesFromTrack = function (arr, tk) {
       if (!Array.isArray(arr) || !tk) return;
+      if (mod.reversed) arr.reverse();
       if (arr.length === tk.keys.length) {
         for (var ki = 0; ki < tk.keys.length; ki++) {
           if (tk.keys[ki].time > 0 || versionMode === 'v37') arr[ki].time = r4(tk.keys[ki].time);
@@ -2218,55 +2265,7 @@
       });
     }
     return out;
-  }
-
-  /**
-   * Encodes an arbitrary slot permutation `order` (`order[targetPos] = setupSlotIndex`)
-   * into minimal Spine-valid `offsets` sorted in ascending setup slot index order using LIS.
-   */
-  function encodeDrawOrderOffsets(order, slotsData) {
-    var n = order.length;
-    if (n === 0) return [];
-    // Longest Increasing Subsequence over `order` gives the maximal set of unchanged slots
-    var dp = new Array(n);
-    var prev = new Array(n);
-    var bestLen = 0, bestEnd = -1;
-    for (var i = 0; i < n; i++) {
-      dp[i] = 1;
-      prev[i] = -1;
-      for (var j = 0; j < i; j++) {
-        if (order[j] < order[i] && dp[j] + 1 > dp[i]) {
-          dp[i] = dp[j] + 1;
-          prev[i] = j;
-        }
-      }
-      if (dp[i] > bestLen) {
-        bestLen = dp[i];
-        bestEnd = i;
-      }
-    }
-    var unchangedSet = {};
-    var k = bestEnd;
-    while (k >= 0) {
-      unchangedSet[order[k]] = true;
-      k = prev[k];
-    }
-    var posBySlot = {};
-    for (var p = 0; p < n; p++) posBySlot[order[p]] = p;
-
-    var offsets = [];
-    for (var sIdx = 0; sIdx < slotsData.length; sIdx++) {
-      if (unchangedSet[sIdx]) continue;
-      if (posBySlot[sIdx] === undefined) continue;
-      offsets.push({
-        slot: slotsData[sIdx].name,
-        offset: posBySlot[sIdx] - sIdx
-      });
-    }
-    return offsets;
-  }
-
-  global.SpineEncodeDrawOrderOffsets = encodeDrawOrderOffsets;;
+  };
 
   global.SpineTimelineConstants = {
     FPS: FPS,

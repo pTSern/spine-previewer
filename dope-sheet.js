@@ -2649,7 +2649,10 @@
       var slot = skel.slots[track.ownerIndex];
       if (track.propType === 'attachment') {
         var att = this.engine.getSlotAttachment(slot);
-        ok = this._upsertKeyOnSpecificTrack(track, targetTime, { name: att ? att.name : null });
+        var attKey = this.engine.getSlotAttachmentPlaceholderName
+          ? this.engine.getSlotAttachmentPlaceholderName(slot, att)
+          : (att ? att.name : null);
+        ok = this._upsertKeyOnSpecificTrack(track, targetTime, { name: attKey || null });
         delete this.engine.slotOverrides[track.ownerIndex];
       } else if (track.propType === 'deform') {
         var dAtt = (track.timeline && track.timeline.attachment) || track.attachment || this.engine.getSlotAttachment(slot);

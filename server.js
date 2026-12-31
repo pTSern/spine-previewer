@@ -13,6 +13,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const { exec } = require('child_process');
+const { createMcpModule } = require('./mcp-module');
 
 const TOOL_DIR = __dirname;
 const WORKSPACE_ROOT = path.resolve(TOOL_DIR, '..', '..');
@@ -24,6 +25,7 @@ const portFlagIdx = args.indexOf('--port');
 if (portFlagIdx >= 0 && args[portFlagIdx + 1]) {
   requestedPort = parseInt(args[portFlagIdx + 1], 10) || requestedPort;
 }
+let activePort = requestedPort;
 
 const MIME_TYPES = {
   '.html': 'text/html; charset=utf-8',
@@ -187,7 +189,7 @@ function scanWorkspaceSpines() {
   return results;
 }
 
-function sendFile(res, filePath) {
+function sendFile(res, filePath, noStore) {
   const ext = path.extname(filePath).toLowerCase();
   const mime = MIME_TYPES[ext] || 'application/octet-stream';
   fs.readFile(filePath, (err, data) => {
@@ -198,7 +200,7 @@ function sendFile(res, filePath) {
     }
     res.writeHead(200, {
       'Content-Type': mime,
-      'Cache-Control': 'no-cache'
+      'Cache-Control': noStore ? 'no-store, no-cache, must-revalidate' : 'no-cache'
     });
     res.end(data);
   });
@@ -209,13 +211,31 @@ function isInsideDir(targetPath, rootDir) {
   return rel && !rel.startsWith('..') && !path.isAbsolute(rel);
 }
 
-function handleRequest(req, res) {
+const mcpModule = createMcpModule({
+  workspaceRoot: WORKSPACE_ROOT,
+  scanWorkspaceSpines,
+  getPort: () => activePort
+});
+
+async function handleRequest(req, res) {
   const parsedUrl = new URL(req.url, 'http://127.0.0.1');
   const pathname = parsedUrl.pathname;
 
+  // Built-in MCP (/mcp, /sse, /messages), Code-Mode (/api/code-mode), and Live Bridge (/api/bridge/*)
+  try {
+    const handled = await mcpModule.handleHttpRequest(req, res, parsedUrl);
+    if (handled) return;
+  } catch (err) {
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: String(err && err.message ? err.message : err) }));
+    }
+    return;
+  }
+
   if (pathname === '/api/workspace-spines') {
     const items = scanWorkspaceSpines();
-    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify({ root: WORKSPACE_ROOT, count: items.length, items }));
     return;
   }
@@ -228,7 +248,7 @@ function handleRequest(req, res) {
       res.end('Forbidden');
       return;
     }
-    sendFile(res, resolved);
+    sendFile(res, resolved, true);
     return;
   }
 
@@ -241,7 +261,7 @@ function handleRequest(req, res) {
     res.end('Forbidden');
     return;
   }
-  sendFile(res, resolvedStatic);
+  sendFile(res, resolvedStatic, false);
 }
 
 function openBrowser(targetUrl) {
@@ -253,23 +273,51 @@ function openBrowser(targetUrl) {
   exec(cmd, () => {});
 }
 
-function startServer(port, retriesLeft) {
-  const server = http.createServer(handleRequest);
-  server.on('error', (err) => {
-    if (err.code === 'EADDRINUSE' && retriesLeft > 0) {
-      startServer(port + 1, retriesLeft - 1);
-      return;
-    }
-    console.error('[spine-preview] Server error:', err.message);
-    process.exit(1);
-  });
-  server.listen(port, '127.0.0.1', () => {
-    const url = `http://127.0.0.1:${port}/`;
-    console.log(`[spine-preview] Running at ${url}`);
-    console.log(`[spine-preview] Workspace root: ${WORKSPACE_ROOT}`);
-    console.log('[spine-preview] Press Ctrl+C to stop.');
-    if (!noOpen) openBrowser(url);
+function startServer(port, retriesLeft, options) {
+  const opts = options || {};
+  return new Promise((resolve, reject) => {
+    const server = http.createServer(handleRequest);
+    server.on('error', (err) => {
+      if (err.code === 'EADDRINUSE' && retriesLeft > 0) {
+        startServer(port + 1, retriesLeft - 1, opts).then(resolve, reject);
+        return;
+      }
+      if (opts.silent) {
+        reject(err);
+        return;
+      }
+      console.error('[spine-preview] Server error:', err.message);
+      process.exit(1);
+    });
+    server.listen(port, '127.0.0.1', () => {
+      const addr = server.address();
+      activePort = typeof addr === 'object' && addr ? addr.port : port;
+      const base = `http://127.0.0.1:${activePort}`;
+      if (!opts.silent) {
+        console.log(`[spine-preview] Web UI:           ${base}/`);
+        console.log(`[spine-preview] MCP (HTTP):       ${base}/mcp`);
+        console.log(`[spine-preview] MCP (Legacy SSE): ${base}/sse`);
+        console.log(`[spine-preview] Code-Mode API:    POST ${base}/api/code-mode`);
+        console.log(`[spine-preview] Workspace root:   ${WORKSPACE_ROOT}`);
+        console.log('[spine-preview] Press Ctrl+C to stop.');
+        if (!noOpen && !opts.noOpen) openBrowser(`${base}/`);
+      }
+      resolve({ server, port: activePort, mcpModule });
+    });
   });
 }
 
-startServer(requestedPort, 10);
+if (require.main === module) {
+  startServer(requestedPort, 10).then(({ server }) => {
+    const shutdown = () => {
+      mcpModule.close();
+      if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+      server.close(() => process.exit(0));
+      setTimeout(() => process.exit(0), 500).unref();
+    };
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
+  });
+} else {
+  module.exports = { startServer, scanWorkspaceSpines, mcpModule, WORKSPACE_ROOT };
+}

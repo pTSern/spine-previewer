@@ -7,12 +7,35 @@ Standalone web-based Spine animation previewer supporting **Spine 3.5, 3.6, 3.7,
 ### Option 1: Zero-Setup Direct Browser Open (Drag & Drop)
 Double-click `tools/spine-preview/index.html` in any modern browser (Chrome, Edge, Firefox) and drag Spine files or an entire folder onto the window.
 
-### Option 2: Local Server + Workspace Browser
+### Option 2: Local Server + Workspace Browser + Built-in AI MCP Server
 Run from the project root (or double-click `tools/spine-preview/start.bat`):
 ```powershell
 node tools/spine-preview/server.js
 ```
-Opens `http://127.0.0.1:4177/` with both **Drag & Drop** and a **Workspace** tab listing all Spine assets found in `assets/` and `temp/` for 1-click preview.
+Hosting `server.js` alone serves everything with **zero external dependencies** and **no separate MCP process**:
+- **Web UI**: `http://127.0.0.1:4177/` (Drag & Drop + Workspace Browser + Live Sync)
+- **Standard MCP (Streamable HTTP)**: `http://127.0.0.1:4177/mcp`
+- **Standard MCP (Legacy SSE)**: `http://127.0.0.1:4177/sse` (+ `/messages`)
+- **Direct Code-Mode HTTP API**: `POST http://127.0.0.1:4177/api/code-mode`
+
+#### Connecting an AI Agent (Antigravity / Cursor / Claude Code)
+```json
+{
+  "mcpServers": {
+    "spine-preview": {
+      "serverUrl": "http://127.0.0.1:4177/mcp"
+    }
+  }
+}
+```
+Click the green **`Live · MCP`** pill in the top bar anytime to inspect endpoints, toggle auto-reload, or copy client config snippets.
+
+#### Built-in MCP Tools & Live AI ↔ User Workflow
+1. **Live Tracking**: `list_workspace_spines`, `get_session_state`, `inspect_skeleton`, `inspect_animation`, `capture_viewport` (returns live WebGL PNG).
+2. **AI Edits Disk Files → Instant Live Preview**: Edit `.json`, `.atlas`, or `.png` on disk with *any* tool (`spine-studio`, Python, scripts). The built-in file watcher auto hot-reloads the browser in-place while preserving active animation, time, skins, camera zoom/pan, and selected node (prompts with a conflict banner if you have unsaved browser edits).
+3. **User Edits Visually → AI Reads & Applies**: Modify bones, slots, hidden slots, draw order, meshes, or Dope Sheet keyframes in the browser, then let AI call `get_user_changes` (structured diff + serialized animation JSON + optional full patched JSON) and optionally `apply_user_changes` (atomic write + automatic `.bak` backup + browser reload).
+4. **Quick Live Viewer Control & Edits**: `control_viewer` (load Spine, switch anim/skin, scrub frame, toggle debug overlays) and `quick_edit` (live non-destructive bone/slot/drawOrder/keyframe tweaks).
+5. **Code-Mode (`code_mode`)**: Execute sandboxed async JavaScript against the injected `spine` API (`spine.listSpines`, `spine.getState`, `spine.inspectSkeleton`, `spine.getUserChanges`, `spine.applyUserChanges`, `spine.control`, `spine.quickEdit`, `spine.captureViewport`, `spine.readJson`, `spine.writeJson`) to batch multi-step inspection or edits in a single round-trip.
 
 ## Features
 - **Auto Version Detection**: Reads `"skeleton": { "spine": "..." }` in `.json` (with structural heuristic fallback) and binary headers in `.skel`, then dynamically loads the matching isolated WebGL runtime (`3.5`–`4.3`).

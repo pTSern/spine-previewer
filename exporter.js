@@ -274,15 +274,31 @@
         if (!bone || !ov) continue;
         var lp = engine.getBoneLocalPose(bone) || bone;
         var wp = engine.getBoneWorldPose(bone) || bone;
+        var origSetup = engine.getOriginalBoneSetup ? engine.getOriginalBoneSetup(bIdx) : engine.getBoneSetupPose(bone);
+        var curSetup = engine.getBoneSetupPose(bone) || origSetup;
         var d = bone.data;
+        var delta = {};
+        if (typeof ov.x === 'number') delta.dx = r4(ov.x - origSetup.x);
+        if (typeof ov.y === 'number') delta.dy = r4(ov.y - origSetup.y);
+        if (typeof ov.rotation === 'number') delta.dRotation = r4(ov.rotation - origSetup.rotation);
+        if (typeof ov.scaleX === 'number') delta.scaleRatioX = Math.abs(origSetup.scaleX) > 1e-6 ? r4(ov.scaleX / origSetup.scaleX) : r4(ov.scaleX);
+        if (typeof ov.scaleY === 'number') delta.scaleRatioY = Math.abs(origSetup.scaleY) > 1e-6 ? r4(ov.scaleY / origSetup.scaleY) : r4(ov.scaleY);
+        if (typeof ov.shearX === 'number') delta.dShearX = r4(ov.shearX - origSetup.shearX);
+        if (typeof ov.shearY === 'number') delta.dShearY = r4(ov.shearY - origSetup.shearY);
         bones.push({
           index: bIdx,
           name: d.name,
           overrides: Object.assign({}, ov),
+          delta: delta,
           setup: {
-            x: r4(d.x), y: r4(d.y), rotation: r4(d.rotation),
-            scaleX: r4(d.scaleX), scaleY: r4(d.scaleY),
-            shearX: r4(d.shearX), shearY: r4(d.shearY)
+            x: r4(origSetup.x), y: r4(origSetup.y), rotation: r4(origSetup.rotation),
+            scaleX: r4(origSetup.scaleX), scaleY: r4(origSetup.scaleY),
+            shearX: r4(origSetup.shearX), shearY: r4(origSetup.shearY)
+          },
+          newSetup: {
+            x: r4(curSetup.x), y: r4(curSetup.y), rotation: r4(curSetup.rotation),
+            scaleX: r4(curSetup.scaleX), scaleY: r4(curSetup.scaleY),
+            shearX: r4(curSetup.shearX), shearY: r4(curSetup.shearY)
           },
           currentLocal: {
             x: r4(lp.x), y: r4(lp.y), rotation: r4(lp.rotation),
@@ -305,12 +321,13 @@
         var sov = engine.slotOverrides[sKeys[j]];
         if (!slot || !sov) continue;
         var sd = slot.data;
+        var setupCol = engine.getSlotSetupColor ? engine.getSlotSetupColor(slot) : sd.color;
         var entry = {
           index: sIdx,
           name: sd.name,
           bone: slot.bone && slot.bone.data ? slot.bone.data.name : null,
           setupAttachment: sd.attachmentName || null,
-          setupColor: rgbaToSpineHex(sd.color)
+          setupColor: rgbaToSpineHex(setupCol)
         };
         if (Object.prototype.hasOwnProperty.call(sov, 'attachmentName')) {
           entry.attachment = sov.attachmentName || null;
@@ -351,11 +368,12 @@
           slotIndex: msIdx,
           slotName: mSlot.data.name,
           attachmentName: (mOv && mOv.attachmentName) || (mConv && mConv.attachmentName) || (mAtt && mAtt.name) || 'mesh',
+          placeholderKey: (mOv && mOv.placeholderKey) || (mConv && mConv.placeholderKey) || (engine.getSlotAttachmentPlaceholderName ? engine.getSlotAttachmentPlaceholderName(mSlot, mAtt) : null) || 'mesh',
           isWeighted: !!(mAtt && mAtt.bones),
           convertedFromRegion: !!mConv,
           grid: mConv ? (mConv.cols + 'x' + mConv.rows) : null,
           vertexCount: mAtt && mAtt.worldVerticesLength ? (mAtt.worldVerticesLength >> 1) : 0,
-          hasDeform: !!(mOv && mOv.deform)
+          hasDeform: !!(mOv && mOv.delta && mOv.delta.some(function (v) { return Math.abs(v) > 1e-4; }))
         });
       }
 
@@ -398,6 +416,105 @@
       soloSlotIndex: engine ? engine.soloSlotIndex : -1,
       totalChanges: totalChanges
     };
+  };
+
+  /**
+   * Produces a rich, AI-friendly diff payload of all pending user edits in the browser editor,
+   * including exact modified animation track keys & version-accurate JSON fragments.
+   */
+  SpineExporter.prototype.getDetailedChangesForAI = function (options) {
+    options = options || {};
+    var summary = this.getChangesSummary();
+    var bundle = this.engine && this.engine.activeBundle;
+    var srcJson = (this.engine && typeof this.engine._getSourceJson === 'function')
+      ? this.engine._getSourceJson()
+      : null;
+
+    var detailedAnimations = [];
+    for (var i = 0; i < summary.animations.length; i++) {
+      var am = summary.animations[i];
+      var origAnimJson = (srcJson && srcJson.animations) ? srcJson.animations[am.name] : null;
+      var patchedAnimJson = (this.engine && typeof this.engine.serializeModifiedAnimationToJson === 'function')
+        ? this.engine.serializeModifiedAnimationToJson(am.name, origAnimJson)
+        : null;
+      var extracted = (this.engine && typeof this.engine.extractAnimationTracks === 'function')
+        ? this.engine.extractAnimationTracks(am.name)
+        : { tracks: [] };
+
+      var editedTrackSet = {};
+      for (var t = 0; t < am.editedTracks.length; t++) editedTrackSet[am.editedTracks[t]] = true;
+
+      var trackSummaries = [];
+      for (var k = 0; k < extracted.tracks.length; k++) {
+        var tr = extracted.tracks[k];
+        if (!am.globalRetimed && !editedTrackSet[tr.id]) continue;
+        trackSummaries.push({
+          id: tr.id,
+          category: tr.category,
+          ownerName: tr.ownerName,
+          propType: tr.propType,
+          keyCount: tr.keys.length,
+          keys: tr.keys.map(function (kf) {
+            return {
+              time: kf.time,
+              frame: Math.round(kf.time * 30),
+              values: kf.values,
+              curveType: kf.curveType,
+              bezier: kf.curveType === 'bezier' ? kf.bezier : undefined
+            };
+          })
+        });
+      }
+
+      var item = Object.assign({}, am, {
+        tracks: trackSummaries
+      });
+      if (options.includeAnimationJson !== false && patchedAnimJson) {
+        item.patchedAnimationJson = patchedAnimJson;
+      }
+      detailedAnimations.push(item);
+    }
+
+    var payload = {
+      skeleton: {
+        name: summary.bundleName,
+        file: summary.skeletonName,
+        relPath: (bundle && bundle.skeleton && bundle.skeleton.entry && bundle.skeleton.entry.path) || null,
+        folder: (bundle && bundle.folder) || null,
+        type: summary.skeletonType,
+        spineVersion: summary.rawVersion,
+        runtimeVersion: summary.runtimeVersion
+      },
+      viewState: {
+        activeSkins: summary.activeSkins,
+        activeAnimation: summary.activeAnimation,
+        time: summary.currentTime,
+        frame: Math.round((summary.currentTime || 0) * 30),
+        flipX: summary.flipX,
+        flipY: summary.flipY
+      },
+      totalChanges: summary.totalChanges,
+      changes: {
+        bones: summary.bones,
+        slots: summary.slots,
+        hiddenSlots: summary.hiddenSlots,
+        soloSlotIndex: summary.soloSlotIndex,
+        meshes: summary.meshes,
+        drawOrder: summary.drawOrder,
+        animations: detailedAnimations
+      }
+    };
+
+    if (options.includePatchedJson && bundle && bundle.skeletonType === 'json') {
+      payload.patchedSkeletonJson = this.buildPatchedSkeletonJson({
+        patchMode: options.patchMode || 'overrides',
+        applyHiddenSlots: options.applyHiddenSlots !== undefined ? !!options.applyHiddenSlots : (summary.hiddenSlots.length > 0),
+        applyAnimEdits: options.applyAnimEdits !== false,
+        syncOverridesToAnimations: options.syncOverridesToAnimations !== false
+      });
+    }
+
+    return payload;
   };
 
   SpineExporter.prototype.updateTopbarBadge = function () {
@@ -537,6 +654,8 @@
     var json = JSON.parse(bundle.skeleton.text);
     var mode = options.patchMode || 'overrides';
     var applyHidden = !!options.applyHiddenSlots;
+    var syncOverridesToAnims = options.syncOverridesToAnimations !== false;
+    var isV4 = this.engine.isV4Runtime ? this.engine.isV4Runtime() : false;
 
     // Index json.bones and json.slots by name
     var jsonBonesByName = {};
@@ -552,14 +671,58 @@
       }
     }
 
+    // Track slot overrides / hidden slots that must stay consistent across animations
+    var overriddenSlotAttachments = {}; // slotName -> true
+    var overriddenSlotColors = {};      // slotName -> true
+
+    // Apply Dope Sheet animation edits FIRST so subsequent bakePose compensation or override sync sees final tracks
+    if (options.applyAnimEdits !== false && typeof this.engine.getModifiedAnimationNames === 'function') {
+      var modAnims = this.engine.getModifiedAnimationNames();
+      if (modAnims.length > 0) {
+        if (!json.animations) json.animations = {};
+        for (var ma = 0; ma < modAnims.length; ma++) {
+          var aName = modAnims[ma];
+          var patchedAnim = this.engine.serializeModifiedAnimationToJson(aName, json.animations[aName]);
+          if (patchedAnim) {
+            json.animations[aName] = patchedAnim;
+            if (Array.isArray(patchedAnim.events) && patchedAnim.events.length > 0) {
+              if (!json.events) json.events = {};
+              for (var evi = 0; evi < patchedAnim.events.length; evi++) {
+                var evName = patchedAnim.events[evi].name;
+                if (evName && !Object.prototype.hasOwnProperty.call(json.events, evName)) {
+                  json.events[evName] = {};
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     if (mode === 'bakePose') {
-      // Bake ALL current live bone & slot transforms into Setup Pose
+      // Bake ALL current live bone & slot transforms into Setup Pose AND compensate animations so they don't double-apply!
       var bones = skel.bones || [];
+      var boneSetupShifts = {}; // boneName -> { dx, dy, dRot, scaleRatioX, scaleRatioY, dShearX, dShearY }
       for (var bi = 0; bi < bones.length; bi++) {
         var bone = bones[bi];
         var jb = jsonBonesByName[bone.data.name];
         if (!jb) continue;
         var lp = this.engine.getBoneLocalPose(bone) || bone;
+        var curSetup = this.engine.getBoneSetupPose(bone) || bone.data;
+        var shift = {
+          dx: lp.x - curSetup.x,
+          dy: lp.y - curSetup.y,
+          dRot: lp.rotation - curSetup.rotation,
+          scaleRatioX: Math.abs(lp.scaleX) > 1e-6 ? (curSetup.scaleX / lp.scaleX) : 1,
+          scaleRatioY: Math.abs(lp.scaleY) > 1e-6 ? (curSetup.scaleY / lp.scaleY) : 1,
+          dShearX: lp.shearX - curSetup.shearX,
+          dShearY: lp.shearY - curSetup.shearY
+        };
+        if (Math.abs(shift.dx) > 1e-4 || Math.abs(shift.dy) > 1e-4 || Math.abs(shift.dRot) > 1e-4 ||
+            Math.abs(shift.scaleRatioX - 1) > 1e-4 || Math.abs(shift.scaleRatioY - 1) > 1e-4 ||
+            Math.abs(shift.dShearX) > 1e-4 || Math.abs(shift.dShearY) > 1e-4) {
+          boneSetupShifts[bone.data.name] = shift;
+        }
         setOrDeleteDefault(jb, 'x', lp.x, 0);
         setOrDeleteDefault(jb, 'y', lp.y, 0);
         setOrDeleteDefault(jb, 'rotation', lp.rotation, 0);
@@ -569,6 +732,92 @@
         setOrDeleteDefault(jb, 'shearY', lp.shearY, 0);
       }
 
+      // Compensate existing animation timelines for the baked Setup Pose shift so animations keep exact original poses!
+      if (syncOverridesToAnims && json.animations && Object.keys(boneSetupShifts).length > 0) {
+        var rotKey = isV4 ? 'value' : 'angle';
+        var bAnimNames = Object.keys(json.animations);
+        for (var bai = 0; bai < bAnimNames.length; bai++) {
+          var bAnim = json.animations[bAnimNames[bai]];
+          if (!bAnim || !bAnim.bones) continue;
+          var shBoneNames = Object.keys(boneSetupShifts);
+          for (var sbi = 0; sbi < shBoneNames.length; sbi++) {
+            var bName = shBoneNames[sbi];
+            var bt = bAnim.bones[bName];
+            if (!bt) continue;
+            var sh = boneSetupShifts[bName];
+            if (Array.isArray(bt.rotate) && Math.abs(sh.dRot) > 1e-4) {
+              for (var rki = 0; rki < bt.rotate.length; rki++) {
+                var rkf = bt.rotate[rki];
+                var rVal = (typeof rkf[rotKey] === 'number' ? rkf[rotKey] : 0) - sh.dRot;
+                setOrDeleteDefault(rkf, rotKey, rVal, 0);
+                if (isV4 && Array.isArray(rkf.curve)) {
+                  for (var ci = 1; ci < rkf.curve.length; ci += 2) rkf.curve[ci] = r4(rkf.curve[ci] - sh.dRot);
+                }
+              }
+            }
+            if (Array.isArray(bt.translate) && (Math.abs(sh.dx) > 1e-4 || Math.abs(sh.dy) > 1e-4)) {
+              for (var tki = 0; tki < bt.translate.length; tki++) {
+                var tkf = bt.translate[tki];
+                setOrDeleteDefault(tkf, 'x', (typeof tkf.x === 'number' ? tkf.x : 0) - sh.dx, 0);
+                setOrDeleteDefault(tkf, 'y', (typeof tkf.y === 'number' ? tkf.y : 0) - sh.dy, 0);
+                if (isV4 && Array.isArray(tkf.curve)) {
+                  if (tkf.curve.length >= 4) { tkf.curve[1] = r4(tkf.curve[1] - sh.dx); tkf.curve[3] = r4(tkf.curve[3] - sh.dx); }
+                  if (tkf.curve.length >= 8) { tkf.curve[5] = r4(tkf.curve[5] - sh.dy); tkf.curve[7] = r4(tkf.curve[7] - sh.dy); }
+                }
+              }
+            }
+            if (Array.isArray(bt.translatex) && Math.abs(sh.dx) > 1e-4) {
+              for (var txki = 0; txki < bt.translatex.length; txki++) {
+                var txkf = bt.translatex[txki];
+                setOrDeleteDefault(txkf, 'value', (typeof txkf.value === 'number' ? txkf.value : 0) - sh.dx, 0);
+                if (isV4 && Array.isArray(txkf.curve)) {
+                  for (var txc = 1; txc < txkf.curve.length; txc += 2) txkf.curve[txc] = r4(txkf.curve[txc] - sh.dx);
+                }
+              }
+            }
+            if (Array.isArray(bt.translatey) && Math.abs(sh.dy) > 1e-4) {
+              for (var tyki = 0; tyki < bt.translatey.length; tyki++) {
+                var tykf = bt.translatey[tyki];
+                setOrDeleteDefault(tykf, 'value', (typeof tykf.value === 'number' ? tykf.value : 0) - sh.dy, 0);
+                if (isV4 && Array.isArray(tykf.curve)) {
+                  for (var tyc = 1; tyc < tykf.curve.length; tyc += 2) tykf.curve[tyc] = r4(tykf.curve[tyc] - sh.dy);
+                }
+              }
+            }
+            if (Array.isArray(bt.scale) && (Math.abs(sh.scaleRatioX - 1) > 1e-4 || Math.abs(sh.scaleRatioY - 1) > 1e-4)) {
+              for (var ski = 0; ski < bt.scale.length; ski++) {
+                var skf = bt.scale[ski];
+                setOrDeleteDefault(skf, 'x', (typeof skf.x === 'number' ? skf.x : 1) * sh.scaleRatioX, 1);
+                setOrDeleteDefault(skf, 'y', (typeof skf.y === 'number' ? skf.y : 1) * sh.scaleRatioY, 1);
+                if (isV4 && Array.isArray(skf.curve)) {
+                  if (skf.curve.length >= 4) { skf.curve[1] = r4(skf.curve[1] * sh.scaleRatioX); skf.curve[3] = r4(skf.curve[3] * sh.scaleRatioX); }
+                  if (skf.curve.length >= 8) { skf.curve[5] = r4(skf.curve[5] * sh.scaleRatioY); skf.curve[7] = r4(skf.curve[7] * sh.scaleRatioY); }
+                }
+              }
+            }
+            if (Array.isArray(bt.scalex) && Math.abs(sh.scaleRatioX - 1) > 1e-4) {
+              for (var sxki = 0; sxki < bt.scalex.length; sxki++) {
+                var sxkf = bt.scalex[sxki];
+                setOrDeleteDefault(sxkf, 'value', (typeof sxkf.value === 'number' ? sxkf.value : 1) * sh.scaleRatioX, 1);
+              }
+            }
+            if (Array.isArray(bt.scaley) && Math.abs(sh.scaleRatioY - 1) > 1e-4) {
+              for (var syki = 0; syki < bt.scaley.length; syki++) {
+                var sykf = bt.scaley[syki];
+                setOrDeleteDefault(sykf, 'value', (typeof sykf.value === 'number' ? sykf.value : 1) * sh.scaleRatioY, 1);
+              }
+            }
+            if (Array.isArray(bt.shear) && (Math.abs(sh.dShearX) > 1e-4 || Math.abs(sh.dShearY) > 1e-4)) {
+              for (var shki = 0; shki < bt.shear.length; shki++) {
+                var shkf = bt.shear[shki];
+                setOrDeleteDefault(shkf, 'x', (typeof shkf.x === 'number' ? shkf.x : 0) - sh.dShearX, 0);
+                setOrDeleteDefault(shkf, 'y', (typeof shkf.y === 'number' ? shkf.y : 0) - sh.dShearY, 0);
+              }
+            }
+          }
+        }
+      }
+
       var slots = skel.slots || [];
       for (var si = 0; si < slots.length; si++) {
         var slot = slots[si];
@@ -576,9 +825,13 @@
         if (!js) continue;
         if (applyHidden && !this.engine.isSlotVisible(si)) {
           delete js.attachment;
+          overriddenSlotAttachments[slot.data.name] = true;
         } else {
           var att = this.engine.getSlotAttachment(slot);
-          if (att && att.name) js.attachment = att.name;
+          var attKey = this.engine.getSlotAttachmentPlaceholderName
+            ? this.engine.getSlotAttachmentPlaceholderName(slot, att)
+            : (att ? att.name : null);
+          if (attKey) js.attachment = attKey;
           else delete js.attachment;
         }
         var sp = this.engine.getSlotActivePose(slot);
@@ -589,7 +842,9 @@
         }
       }
     } else {
-      // 'overrides': surgically patch only user-modified bones & slots
+      // 'overrides': surgically patch user Setup Pose bone overrides & slot overrides
+      // (Since boneOverrides are already Setup Pose values synced into bone.data during live preview,
+      // writing them directly to json.bones guarantees 100% WYSIWYG parity across all animations!)
       var bKeys = Object.keys(this.engine.boneOverrides || {});
       for (var bk = 0; bk < bKeys.length; bk++) {
         var bIdx = parseInt(bKeys[bk], 10);
@@ -618,46 +873,98 @@
         if (Object.prototype.hasOwnProperty.call(sov, 'attachmentName')) {
           if (sov.attachmentName) targetJs.attachment = sov.attachmentName;
           else delete targetJs.attachment;
+          overriddenSlotAttachments[sObj.data.name] = true;
         }
         if (sov.color) {
           var sHex = rgbaToSpineHex(sov.color);
           if (sHex === 'ffffffff') delete targetJs.color;
           else targetJs.color = sHex;
+          overriddenSlotColors[sObj.data.name] = true;
         }
       }
 
       if (applyHidden && this.engine.hasHiddenOrSoloSlots()) {
         for (var hs = 0; hs < skel.slots.length; hs++) {
           if (!this.engine.isSlotVisible(hs)) {
-            var hJs = jsonSlotsByName[skel.slots[hs].data.name];
+            var hsName = skel.slots[hs].data.name;
+            var hJs = jsonSlotsByName[hsName];
             if (hJs) delete hJs.attachment;
+            overriddenSlotAttachments[hsName] = true;
           }
         }
       }
     }
 
-    // Patch modified Mesh vertices & Region->Mesh conversions into json.skins (supports 3.5-3.7 object & 3.8-4.3 array skins!)
-    var forEachSkinAttachment = function (slotName, attName, fn) {
+    // Reconcile conflicting animation slot tracks so overridden/hidden slots match editor preview during playback!
+    if (syncOverridesToAnims && json.animations &&
+        (Object.keys(overriddenSlotAttachments).length > 0 || Object.keys(overriddenSlotColors).length > 0)) {
+      var animNamesForSlots = Object.keys(json.animations);
+      for (var sa = 0; sa < animNamesForSlots.length; sa++) {
+        var saObj = json.animations[animNamesForSlots[sa]];
+        if (!saObj || !saObj.slots) continue;
+        var slNames = Object.keys(saObj.slots);
+        for (var slI = 0; slI < slNames.length; slI++) {
+          var slN = slNames[slI];
+          var slTrack = saObj.slots[slN];
+          if (!slTrack) continue;
+          if (overriddenSlotAttachments[slN]) {
+            delete slTrack.attachment;
+          }
+          if (overriddenSlotColors[slN]) {
+            delete slTrack.color;
+            delete slTrack.rgba;
+            delete slTrack.rgb;
+            delete slTrack.alpha;
+          }
+          if (Object.keys(slTrack).length === 0) {
+            delete saObj.slots[slN];
+          }
+        }
+        if (Object.keys(saObj.slots).length === 0) {
+          delete saObj.slots;
+        }
+      }
+    }
+
+    // Patch modified Mesh vertices & Region->Mesh conversions into json.skins (supports 3.5-3.7 object & 3.8-4.3 array skins,
+    // AND handles skin placeholder keys where skinKey !== entry.name!)
+    var forEachSkinAttachment = function (slotName, placeholderKey, attName, allowedSkins, fn) {
       if (!json.skins) return;
+      var visitSkinMap = function (skinName, skinMap) {
+        if (allowedSkins && allowedSkins.length > 0 && allowedSkins.indexOf(skinName) === -1) return;
+        if (!skinMap || !skinMap[slotName]) return;
+        var slotMap = skinMap[slotName];
+        if (placeholderKey && slotMap[placeholderKey]) {
+          fn(slotMap, placeholderKey, skinName);
+          return;
+        }
+        if (attName && slotMap[attName]) {
+          fn(slotMap, attName, skinName);
+          return;
+        }
+        var keys = Object.keys(slotMap);
+        for (var k = 0; k < keys.length; k++) {
+          var entry = slotMap[keys[k]];
+          if (entry && attName && entry.name === attName) {
+            fn(slotMap, keys[k], skinName);
+          }
+        }
+      };
+
       if (Array.isArray(json.skins)) {
         for (var i = 0; i < json.skins.length; i++) {
           var skObj = json.skins[i];
-          if (skObj && skObj.attachments && skObj.attachments[slotName] && skObj.attachments[slotName][attName]) {
-            fn(skObj.attachments[slotName], attName, skObj.name);
-          }
+          if (skObj && skObj.attachments) visitSkinMap(skObj.name, skObj.attachments);
         }
       } else if (typeof json.skins === 'object') {
         var skNames = Object.keys(json.skins);
         for (var j = 0; j < skNames.length; j++) {
-          var skMap = json.skins[skNames[j]];
-          if (skMap && skMap[slotName] && skMap[slotName][attName]) {
-            fn(skMap[slotName], attName, skNames[j]);
-          }
+          visitSkinMap(skNames[j], json.skins[skNames[j]]);
         }
       }
     };
 
-    var buildWeightedJsonVertices = function (att, deformArr) {
+    var buildWeightedJsonVertices = function (att, deltaArr) {
       var out = [];
       var bones = att.bones || [];
       var verts = att.vertices || [];
@@ -668,8 +975,8 @@
         out.push(count);
         for (var k = 0; k < count; k++, v++, skip++) {
           var bIdx = bones[v];
-          var vx = (verts[skip * 3] || 0) + ((deformArr && deformArr[skip * 2]) || 0);
-          var vy = (verts[skip * 3 + 1] || 0) + ((deformArr && deformArr[skip * 2 + 1]) || 0);
+          var vx = (verts[skip * 3] || 0) + ((deltaArr && deltaArr[skip * 2]) || 0);
+          var vy = (verts[skip * 3 + 1] || 0) + ((deltaArr && deltaArr[skip * 2 + 1]) || 0);
           var w = verts[skip * 3 + 2] || 0;
           out.push(bIdx, r4(vx), r4(vy), r4(w));
         }
@@ -685,8 +992,14 @@
       if (!conv || !cSlot || !conv.meshAttachment) continue;
       var mAtt = conv.meshAttachment;
       var mOvForConv = this.engine.meshOverrides && this.engine.meshOverrides[cIdx];
-      var finalVerts = (mOvForConv && mOvForConv.deform) ? mOvForConv.deform : Array.from(mAtt.vertices || []);
-      forEachSkinAttachment(cSlot.data.name, conv.attachmentName, function (slotAttMap, aKey) {
+      var baseVerts = Array.from(mAtt.vertices || []);
+      var finalVerts = baseVerts.map(function (v, idx) {
+        return v + ((mOvForConv && mOvForConv.delta && mOvForConv.delta[idx]) || 0);
+      });
+      var convAllowedSkins = Array.isArray(conv.replacedSkins)
+        ? conv.replacedSkins.map(function (r) { return typeof r === 'string' ? r : r.skinName; })
+        : null;
+      forEachSkinAttachment(cSlot.data.name, conv.placeholderKey, conv.attachmentName, convAllowedSkins, function (slotAttMap, aKey) {
         var origEntry = slotAttMap[aKey] || {};
         var meshJson = {
           type: 'mesh',
@@ -697,7 +1010,8 @@
           width: r4(mAtt.width || origEntry.width || 0),
           height: r4(mAtt.height || origEntry.height || 0)
         };
-        if (origEntry.path || (mAtt.path && mAtt.path !== conv.attachmentName)) {
+        if (origEntry.name) meshJson.name = origEntry.name;
+        if (origEntry.path || (mAtt.path && mAtt.path !== (origEntry.name || aKey))) {
           meshJson.path = origEntry.path || mAtt.path;
         }
         if (origEntry.color) meshJson.color = origEntry.color;
@@ -711,46 +1025,34 @@
       if (this.engine.meshConvertedAttachments && this.engine.meshConvertedAttachments[msIdx]) continue;
       var mov = this.engine.meshOverrides[meshOvKeys[mk]];
       var mSlotObj = skel.slots[msIdx];
-      if (!mov || !mov.deform || !mov.attachment || !mSlotObj) continue;
+      if (!mov || !mov.delta || !mov.attachment || !mSlotObj) continue;
       var targetDefAtt = mov.deformAttachment || mov.attachment;
-      var newJsonVerts = targetDefAtt.bones
-        ? buildWeightedJsonVertices(targetDefAtt, mov.deform)
-        : mov.deform.map(r4);
-      forEachSkinAttachment(mSlotObj.data.name, targetDefAtt.name, function (slotAttMap, aKey) {
+      var newJsonVerts;
+      if (targetDefAtt.bones) {
+        newJsonVerts = buildWeightedJsonVertices(targetDefAtt, mov.delta);
+      } else {
+        var origVerts = targetDefAtt.vertices || [];
+        newJsonVerts = [];
+        for (var vi = 0; vi < origVerts.length; vi++) {
+          newJsonVerts.push(r4((origVerts[vi] || 0) + (mov.delta[vi] || 0)));
+        }
+      }
+      var locs = this.engine.findAttachmentSkinLocations
+        ? this.engine.findAttachmentSkinLocations(msIdx, targetDefAtt, mov.placeholderKey || targetDefAtt.name)
+        : [];
+      var allowedSkinNames = locs.length > 0 ? locs.map(function (l) { return l.skinName; }) : null;
+      var targetKey = (locs.length > 0 && locs[0].placeholderKey) ? locs[0].placeholderKey : (mov.placeholderKey || targetDefAtt.name);
+      forEachSkinAttachment(mSlotObj.data.name, targetKey, targetDefAtt.name, allowedSkinNames, function (slotAttMap, aKey) {
         if (slotAttMap[aKey]) {
           slotAttMap[aKey].vertices = newJsonVerts;
         }
       });
     }
 
-    // Apply Dope Sheet animation edits cleanly in version-accurate JSON wire format
-    if (options.applyAnimEdits !== false && typeof this.engine.getModifiedAnimationNames === 'function') {
-      var modAnims = this.engine.getModifiedAnimationNames();
-      if (modAnims.length > 0) {
-        if (!json.animations) json.animations = {};
-        for (var ma = 0; ma < modAnims.length; ma++) {
-          var aName = modAnims[ma];
-          var patchedAnim = this.engine.serializeModifiedAnimationToJson(aName, json.animations[aName]);
-          if (patchedAnim) {
-            json.animations[aName] = patchedAnim;
-            // Ensure any event names referenced in animation exist in top-level json.events
-            if (Array.isArray(patchedAnim.events) && patchedAnim.events.length > 0) {
-              if (!json.events) json.events = {};
-              for (var evi = 0; evi < patchedAnim.events.length; evi++) {
-                var evName = patchedAnim.events[evi].name;
-                if (evName && !Object.prototype.hasOwnProperty.call(json.events, evName)) {
-                  json.events[evName] = {};
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
     // Patch Setup Draw Order if user reordered slots (or baked live draw order)
     var targetDrawOrder = null;
-    if (this.engine.hasDrawOrderOverride()) {
+    var hasUserDrawOrderOverride = this.engine.hasDrawOrderOverride();
+    if (hasUserDrawOrderOverride) {
       targetDrawOrder = this.engine.drawOrderOverride.slice();
     } else if (mode === 'bakePose') {
       var curLiveOrd = this.engine.getDrawOrderIndices();
@@ -769,8 +1071,18 @@
         }
       }
       if (newJsonSlots.length === json.slots.length) {
-        // Re-encode any existing animation drawOrder offsets relative to the new json.slots setup order
-        if (json.animations && typeof global.SpineEncodeDrawOrderOffsets === 'function') {
+        if (hasUserDrawOrderOverride && syncOverridesToAnims && json.animations) {
+          // User explicitly pinned a custom Draw Order override -> remove conflicting anim.drawOrder timelines
+          // so exported playback preserves the exact Z-order shown in the editor!
+          var dAnimKeys = Object.keys(json.animations);
+          for (var dak = 0; dak < dAnimKeys.length; dak++) {
+            var dAnim = json.animations[dAnimKeys[dak]];
+            if (dAnim && Array.isArray(dAnim.drawOrder)) {
+              delete dAnim.drawOrder;
+            }
+          }
+        } else if (json.animations && typeof global.SpineEncodeDrawOrderOffsets === 'function') {
+          // Preserve animations' drawOrder keyframes relative to the newly baked json.slots order
           var origNames = json.slots.map(function (s) { return s.name; });
           var animKeys = Object.keys(json.animations);
           for (var ak = 0; ak < animKeys.length; ak++) {
@@ -779,7 +1091,6 @@
             for (var kfIdx = 0; kfIdx < animObj.drawOrder.length; kfIdx++) {
               var kf = animObj.drawOrder[kfIdx];
               if (!kf || !Array.isArray(kf.offsets) || kf.offsets.length === 0) continue;
-              // Resolve original slot-name permutation for this keyframe
               var n = origNames.length;
               var resolved = new Array(n);
               for (var r0 = 0; r0 < n; r0++) resolved[r0] = -1;
@@ -800,7 +1111,6 @@
               for (var fill = n - 1; fill >= 0; fill--) {
                 if (resolved[fill] === -1) resolved[fill] = unchanged[uPtr--];
               }
-              // Map resolved names to indices in newJsonSlots
               var permInNew = resolved.map(function (oldIdx) { return newIndexBySlotName[origNames[oldIdx]]; });
               var reEncoded = global.SpineEncodeDrawOrderOffsets(permInNew, newJsonSlots);
               if (reEncoded.length > 0) kf.offsets = reEncoded;
@@ -1000,6 +1310,7 @@
       patchMode: patchModeEl ? patchModeEl.value : 'overrides',
       applyHiddenSlots: !!($('chkExportApplyHidden') && $('chkExportApplyHidden').checked),
       applyAnimEdits: !!($('chkExportAnimEdits') && $('chkExportAnimEdits').checked),
+      syncOverridesToAnimations: !($('chkExportSyncAnims') && !$('chkExportSyncAnims').checked),
       includeSkeleton: !!($('chkExportSkeleton') && $('chkExportSkeleton').checked),
       includeAtlasAndTextures: !!($('chkExportAtlas') && $('chkExportAtlas').checked),
       includeManifest: !!($('chkExportManifest') && $('chkExportManifest').checked),

@@ -11,6 +11,7 @@
   var DopeSheetClass = global.SpineDopeSheet;
   var AtlasViewerClass = global.SpineAtlasViewer;
   var ExporterClass = global.SpineExporter;
+  var LiveBridgeClass = global.SpineLiveBridge;
 
   // DOM helpers
   function $(id) { return document.getElementById(id); }
@@ -21,6 +22,7 @@
     dopeSheet: null,
     atlasViewer: null,
     exporter: null,
+    liveBridge: null,
     viewMode: 'animation', // 'animation' | 'atlas' | 'bake'
     transformTool: 'select', // 'select' | 'translate' | 'rotate' | 'scale' | 'shear' | 'mesh'
     treeVisible: true,
@@ -77,6 +79,7 @@
         },
         onChangesUpdate: function () {
           if (state.exporter) state.exporter.updateTopbarBadge();
+          if (state.liveBridge) state.liveBridge.notifyChangesUpdated();
         },
         onError: function (err) {
           showError('Render error: ' + (err && err.message ? err.message : String(err)));
@@ -222,6 +225,31 @@
       state.exporter = new ExporterClass(state.engine, state.atlasViewer);
     }
 
+    if (LiveBridgeClass) {
+      state.liveBridge = new LiveBridgeClass({
+        state: state,
+        loadWorkspaceItem: loadWorkspaceItem,
+        hotReloadActiveBundle: hotReloadActiveBundle,
+        setViewMode: setViewMode,
+        setTransformTool: setTransformTool,
+        switchTab: switchTab,
+        setSpeed: setSpeed,
+        updatePlayIcon: updatePlayIcon,
+        refreshSkinsUi: function () {
+          renderSkinChips();
+          if (state.inspector) {
+            state.inspector.renderTree();
+            state.inspector.renderProperties();
+          }
+        },
+        refreshAnimationsUi: function () {
+          renderAnimationList();
+          var activeAnimObj = state.animations.find(function (a) { return a.name === state.engine.currentAnimation; });
+          syncTimelineRange(activeAnimObj ? activeAnimObj.duration : (state.engine.duration || 0));
+        }
+      });
+    }
+
     bindTopbarEvents();
     bindTreeDockResizer();
     bindResponsiveIconBars();
@@ -231,12 +259,14 @@
     bindSidebarControls();
     bindKeyboardShortcuts();
     probeWorkspaceServer();
+    if (state.liveBridge) state.liveBridge.start();
 
     // Expose debug hook for automated QA / inspection
     global.__SPINE_PREVIEW_APP__ = {
       state: state,
       loadBundle: loadBundle,
       loadWorkspaceItem: loadWorkspaceItem,
+      hotReloadActiveBundle: hotReloadActiveBundle,
       handleIncomingEntries: handleIncomingEntries,
       setViewMode: setViewMode,
       setTransformTool: setTransformTool,
@@ -443,7 +473,7 @@
     if (entry.type === 'mesh') {
       if (entry.prevOverride) {
         state.engine.meshOverrides[entry.slotIndex] = Object.assign({}, entry.prevOverride, {
-          deform: entry.prevOverride.deform ? entry.prevOverride.deform.slice() : []
+          delta: entry.prevOverride.delta ? entry.prevOverride.delta.slice() : []
         });
       } else {
         delete state.engine.meshOverrides[entry.slotIndex];
@@ -837,7 +867,9 @@
     return loadBundle(bundle);
   }
 
-  function loadBundle(bundle) {
+  function loadBundle(bundle, loadOpts) {
+    loadOpts = loadOpts || {};
+    var preserve = loadOpts.preserveState || null;
     hideError();
     state.activeBundle = bundle;
     updateBundleHud();
@@ -850,6 +882,32 @@
       state.selectedSkins = (meta.initialSkins && meta.initialSkins.length > 0)
         ? meta.initialSkins.slice()
         : (state.skins.length > 0 ? [state.skins[0]] : []);
+
+      // If hot-reloading after disk edit, seamlessly restore skins, animation, time, playing, and camera!
+      if (preserve) {
+        if (Array.isArray(preserve.skins) && preserve.skins.length > 0) {
+          var keptSkins = preserve.skins.filter(function (s) { return state.skins.indexOf(s) !== -1; });
+          if (keptSkins.length > 0) {
+            state.selectedSkins = keptSkins;
+            state.engine.setSkins(keptSkins);
+          }
+        }
+        if (preserve.animation && state.animations.some(function (a) { return a.name === preserve.animation; })) {
+          state.engine.playAnimation(preserve.animation, false);
+          var dur = state.engine.duration || 0;
+          var t = Math.max(0, dur > 0 ? Math.min(preserve.time || 0, dur) : 0);
+          state.engine.seek(t);
+        }
+        if (typeof preserve.playing === 'boolean') {
+          state.engine.setPlaying(preserve.playing);
+        }
+        if (preserve.camera) {
+          state.engine.viewScale = preserve.camera.viewScale || 1;
+          state.engine.panX = preserve.camera.panX || 0;
+          state.engine.panY = preserve.camera.panY || 0;
+          onEngineCameraChange(state.engine.viewScale, state.engine.panX, state.engine.panY);
+        }
+      }
 
       $('emptyDropZone').classList.add('hidden');
       $('transformToolbar').classList.remove('hidden');
@@ -877,13 +935,22 @@
       $('chkPma').checked = !!meta.premultipliedAlpha;
 
       // Sync play/pause icon
-      updatePlayIcon(true);
+      updatePlayIcon(!!state.engine.playing);
 
       // Render lists, inspector, dope sheet, node tree & atlas viewer
       renderAnimationList();
       renderSkinChips();
       renderInspector(bundle, meta);
-      if (state.inspector) state.inspector.onSkeletonLoaded();
+      if (state.inspector) {
+        state.inspector.onSkeletonLoaded();
+        if (preserve && preserve.selectedNode) {
+          if (preserve.selectedNode.type === 'bone') {
+            state.inspector.selectBoneByName(preserve.selectedNode.name, { openProperties: false, scrollIntoView: false });
+          } else if (preserve.selectedNode.type === 'slot') {
+            state.inspector.selectSlotByName(preserve.selectedNode.name, { openProperties: false, scrollIntoView: false });
+          }
+        }
+      }
       if (state.dopeSheet) state.dopeSheet.onSkeletonLoaded();
       if (state.atlasViewer) {
         state.atlasViewer.onSkeletonLoaded();
@@ -896,9 +963,13 @@
       // Update timeline bounds for actual active animation
       var activeAnimObj = state.animations.find(function (a) { return a.name === state.engine.currentAnimation; }) || state.animations[0];
       syncTimelineRange(activeAnimObj ? activeAnimObj.duration : 0);
+      if (preserve) {
+        onEngineTimeUpdate(state.engine.currentTime || 0, state.engine.duration || 0);
+      }
 
       // Highlight active item in workspace tab if open
       highlightWorkspaceActive(bundle.id);
+      if (state.liveBridge) state.liveBridge.pushStateNow();
       if (typeof global.__REFRESH_ICON_COLLAPSE__ === 'function') {
         requestAnimationFrame(function () { global.__REFRESH_ICON_COLLAPSE__(); });
       }
@@ -909,6 +980,37 @@
         hint = ' — Try selecting another version in the top-right Runtime dropdown if the file header version does not match its schema.';
       }
       showError('Failed to load ' + bundle.skeletonName + ': ' + (err && err.message ? err.message : String(err)) + hint);
+      if (loadOpts.rethrow) throw err;
+    });
+  }
+
+  function hotReloadActiveBundle(opts) {
+    var b = state.activeBundle;
+    if (!b || !b._workspaceItem) {
+      return Promise.resolve({ reloaded: false, reason: 'No active workspace Spine bundle' });
+    }
+    var preserveState = {
+      animation: state.engine ? state.engine.currentAnimation : '',
+      time: state.engine ? (state.engine.currentTime || 0) : 0,
+      playing: state.engine ? !!state.engine.playing : true,
+      skins: state.selectedSkins ? state.selectedSkins.slice() : [],
+      selectedNode: state.engine && state.engine.selectedNode ? Object.assign({}, state.engine.selectedNode) : null,
+      camera: state.engine ? {
+        viewScale: state.engine.viewScale,
+        panX: state.engine.panX,
+        panY: state.engine.panY
+      } : null
+    };
+    return Loader.fetchWorkspaceBundle(b._workspaceItem, true).then(function (freshBundle) {
+      state.bundles = [freshBundle];
+      return loadBundle(freshBundle, { preserveState: preserveState, rethrow: true }).then(function () {
+        return {
+          reloaded: true,
+          skeleton: freshBundle.name,
+          animation: state.engine ? state.engine.currentAnimation : null,
+          time: state.engine ? state.engine.currentTime : 0
+        };
+      });
     });
   }
 
@@ -951,6 +1053,7 @@
     if (state.dopeSheet) state.dopeSheet.reset();
     if (state.atlasViewer) state.atlasViewer.reset();
     if (state.exporter) state.exporter.updateTopbarBadge();
+    if (state.liveBridge) state.liveBridge.pushStateNow();
     clearEventsLog();
     hideStaging();
     hideError();
@@ -1133,7 +1236,7 @@
             if (state.dopeSheet && state.dopeSheet.autoKey && state.engine.currentAnimation) {
               var nextDef = finMesh.lastDeform ? finMesh.lastDeform.slice() : null;
               if (finMesh.prevOverride) {
-                state.engine.meshOverrides[finMesh.slotIndex] = Object.assign({}, finMesh.prevOverride, { deform: finMesh.prevOverride.deform.slice() });
+                state.engine.meshOverrides[finMesh.slotIndex] = Object.assign({}, finMesh.prevOverride, { delta: (finMesh.prevOverride.delta || []).slice() });
               } else {
                 delete state.engine.meshOverrides[finMesh.slotIndex];
               }
@@ -1180,12 +1283,13 @@
             if (state.dopeSheet && state.dopeSheet.autoKey && state.engine.currentAnimation) {
               var bObj = state.engine.skeleton && state.engine.skeleton.bones[finished.boneIndex];
               var lpSnap = bObj ? Object.assign({}, state.engine.getBoneLocalPose(bObj)) : null;
-              // Restore static boneOverride to pre-drag state so the newly recorded keyframe drives playback cleanly
+              // Restore static boneOverride AND bone.data Setup Pose to pre-drag state before recording keyframe
               if (finished.prevOverride) {
                 state.engine.boneOverrides[finished.boneIndex] = Object.assign({}, finished.prevOverride);
               } else {
                 delete state.engine.boneOverrides[finished.boneIndex];
               }
+              state.engine._syncBoneSetupOverridesToData();
               var propMap = { translate: 'translate', rotate: 'rotate', scale: 'scale', shear: 'shear' };
               var pType = propMap[finished.tool];
               if (lpSnap && pType) {
@@ -1453,6 +1557,7 @@
           syncTimelineRange(anim.duration);
           renderAnimationList();
           if (state.dopeSheet) state.dopeSheet.onAnimationChanged();
+          if (state.liveBridge) state.liveBridge.scheduleStatePush();
         });
         listEl.appendChild(btn);
       })(filtered[i]);
@@ -1497,6 +1602,7 @@
           if (state.atlasViewer && state.atlasViewer.bakeSource === 'slots') {
             state.atlasViewer.markBakeDirty(true);
           }
+          if (state.liveBridge) state.liveBridge.scheduleStatePush();
         });
         listEl.appendChild(chip);
       })(state.skins[i]);
@@ -1657,6 +1763,11 @@
         var expModal = $('exportModal');
         if (expModal && !expModal.classList.contains('hidden')) {
           if (state.exporter && !state.exporter._exporting) state.exporter.closeModal();
+          return;
+        }
+        var mcpModalEl = $('mcpModal');
+        if (mcpModalEl && !mcpModalEl.classList.contains('hidden')) {
+          if (state.liveBridge) state.liveBridge.closeMcpModal();
           return;
         }
         var lb = $('partLightbox');

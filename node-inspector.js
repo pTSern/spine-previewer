@@ -1561,7 +1561,7 @@
             self.callbacks.onPushUndo({
               type: 'mesh',
               slotIndex: slotIndex,
-              prevOverride: Object.assign({}, self.engine.meshOverrides[slotIndex], { deform: self.engine.meshOverrides[slotIndex].deform.slice() })
+              prevOverride: Object.assign({}, self.engine.meshOverrides[slotIndex], { delta: (self.engine.meshOverrides[slotIndex].delta || []).slice() })
             });
           }
           self.engine.resetMeshOverride(slotIndex);
@@ -1823,7 +1823,7 @@
     if (this.callbacks.isAutoKeyEnabled && this.callbacks.isAutoKeyEnabled() &&
         this.callbacks.onAutoKeyDeform && this.engine.currentAnimation) {
       if (res.prevOverride) {
-        this.engine.meshOverrides[res.slotIndex] = Object.assign({}, res.prevOverride, { deform: res.prevOverride.deform.slice() });
+        this.engine.meshOverrides[res.slotIndex] = Object.assign({}, res.prevOverride, { delta: (res.prevOverride.delta || []).slice() });
       } else {
         delete this.engine.meshOverrides[res.slotIndex];
       }
@@ -2023,7 +2023,7 @@
       var bone = refs.bone;
       var lp = this.engine.getBoneLocalPose(bone);
       var wp = this.engine.getBoneWorldPose(bone);
-      var d = bone.data;
+      var d = this.engine.getBoneSetupPose(bone) || bone.data;
       if (!lp || !wp) return;
 
       var setInputIfIdle = function (inp, val, digits) {

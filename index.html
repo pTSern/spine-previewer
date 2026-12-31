@@ -70,6 +70,11 @@
       </div>
 
       <div class="topbar-right">
+        <button id="btnMcpStatus" class="btn btn-mcp hidden" type="button" title="Built-in Live Sync &amp; AI MCP Server (click for endpoints &amp; config)">
+          <span id="mcpStatusDot" class="mcp-dot live"></span>
+          <span id="mcpStatusText" class="btn-label">Live · MCP</span>
+        </button>
+
         <label class="runtime-picker" title="Auto-detect version from JSON/.skel or override runtime">
           <span class="btn-label">Runtime</span>
           <select id="runtimeOverride">
@@ -226,6 +231,18 @@
               <div id="errorText" class="error-text"></div>
               <button id="btnDismissError" class="btn btn-xs">Dismiss</button>
             </div>
+
+            <!-- External Disk File Change Conflict Banner (when AI edits disk while user has unsaved edits) -->
+            <div id="diskConflictBanner" class="staging-banner disk-conflict-banner hidden">
+              <div id="diskConflictText" class="staging-text"></div>
+              <div class="disk-conflict-actions">
+                <button id="btnDiskConflictReload" class="btn btn-xs btn-primary" type="button">Reload from Disk</button>
+                <button id="btnDiskConflictKeep" class="btn btn-xs" type="button">Keep Edits</button>
+              </div>
+            </div>
+
+            <!-- Live Sync Toast -->
+            <div id="liveSyncToast" class="live-sync-toast hidden"></div>
 
             <!-- Multi-skeleton Switcher HUD -->
             <div id="bundleHud" class="hud hud-top-left hidden">
@@ -869,6 +886,7 @@
             <div class="export-checks-grid">
               <label class="toggle-item"><input id="chkExportSkeleton" type="checkbox" checked /><span>Modified Skeleton (.json/.skel)</span></label>
               <label class="toggle-item"><input id="chkExportAnimEdits" type="checkbox" checked /><span>Apply Dope Sheet Anim Edits</span></label>
+              <label class="toggle-item" title="Ensure overridden slots, hidden slots, draw order, or baked pose stay consistent during animation playback"><input id="chkExportSyncAnims" type="checkbox" checked /><span>Sync Overrides to Animations</span></label>
               <label class="toggle-item"><input id="chkExportAtlas" type="checkbox" checked /><span>Atlas &amp; Texture Pages</span></label>
               <label class="toggle-item"><input id="chkExportManifest" type="checkbox" checked /><span>Changes Diff (changes.json)</span></label>
               <label class="toggle-item"><input id="chkExportApplyHidden" type="checkbox" /><span>Clear Hidden Slots in JSON</span></label>
@@ -883,6 +901,61 @@
           <div class="export-footer-btns">
             <button id="btnCancelExportModal" class="btn btn-secondary" type="button">Cancel</button>
             <button id="btnConfirmExportZip" class="btn btn-primary" type="button">Download .zip</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Built-in MCP & Live Sync Modal -->
+    <div id="mcpModal" class="part-lightbox hidden">
+      <div class="export-modal-card mcp-modal-card">
+        <div class="part-lightbox-head">
+          <div class="export-modal-title-wrap">
+            <span class="part-lightbox-title">Live Sync &amp; Built-in AI MCP Server</span>
+            <span class="export-modal-sub">Hosted directly inside server.js · Standard MCP HTTP/SSE + Code-Mode</span>
+          </div>
+          <button id="btnCloseMcpModal" class="btn btn-xs" type="button">✕</button>
+        </div>
+
+        <div class="export-modal-body">
+          <div class="export-section">
+            <div class="export-section-title">Live Disk File Sync (AI Edits Disk → Live Preview Auto-Reloads)</div>
+            <div class="mcp-sync-row">
+              <label class="toggle-item"><input id="chkMcpAutoReload" type="checkbox" checked /><span>Auto hot-reload when Spine files change on disk</span></label>
+              <button id="btnMcpReloadNow" class="btn btn-xs btn-secondary" type="button">Reload Now</button>
+            </div>
+            <div class="mcp-meta-line"><span class="muted">Watched files:</span> <span id="mcpWatchedList" class="mono-code">None</span></div>
+          </div>
+
+          <div class="export-section">
+            <div class="export-section-title">MCP Endpoints (Zero Separate Server Required)</div>
+            <div class="mcp-endpoint-row">
+              <span class="mcp-tag">Streamable HTTP</span>
+              <code id="mcpHttpUrl" class="mcp-url">http://127.0.0.1:4177/mcp</code>
+              <button id="btnCopyMcpHttp" class="btn btn-xs" type="button">Copy</button>
+            </div>
+            <div class="mcp-endpoint-row">
+              <span class="mcp-tag">Legacy SSE</span>
+              <code id="mcpSseUrl" class="mcp-url">http://127.0.0.1:4177/sse</code>
+              <button id="btnCopyMcpSse" class="btn btn-xs" type="button">Copy</button>
+            </div>
+            <div class="mcp-endpoint-row">
+              <span class="mcp-tag">Code-Mode HTTP</span>
+              <code id="mcpCodeModeUrl" class="mcp-url">http://127.0.0.1:4177/api/code-mode</code>
+            </div>
+          </div>
+
+          <div class="export-section">
+            <div class="export-section-title-row">
+              <span class="export-section-title">MCP Client Config Snippet</span>
+              <button id="btnCopyMcpConfig" class="btn btn-xs" type="button">Copy JSON</button>
+            </div>
+            <pre id="mcpConfigPre" class="mcp-config-pre"></pre>
+          </div>
+
+          <div class="export-section">
+            <div class="export-section-title">Exposed Tools</div>
+            <div id="mcpToolsSummary" class="mcp-tools-summary mono-code"></div>
           </div>
         </div>
       </div>
@@ -921,6 +994,7 @@
   <script src="./dope-sheet.js"></script>
   <script src="./exporter.js"></script>
   <script src="./atlas-viewer.js"></script>
+  <script src="./live-bridge.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>
